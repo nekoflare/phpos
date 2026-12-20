@@ -1,0 +1,9 @@
+# busybox init runs OpenRC (as on Alpine). The console is /dev/console
+# (COM1 + framebuffer).
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+::respawn:-/bin/sh
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown
+::shutdown:/bin/sync

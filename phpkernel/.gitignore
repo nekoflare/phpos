@@ -1,0 +1,7 @@
+/build/
+/kernel/bin/
+/kernel/obj/
+# Fetched by kernel/get-deps
+/kernel/cc-runtime/
+/kernel/freestanding-c-hdrs/
+/kernel/limine-protocol/

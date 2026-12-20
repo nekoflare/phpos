@@ -1,0 +1,3 @@
+# phpkernel has no block devices: / is the initramfs.
+# <fs>	<mountpoint>	<type>	<opts>	<dump/pass>
+rootfs	/	rootfs	defaults	0 0

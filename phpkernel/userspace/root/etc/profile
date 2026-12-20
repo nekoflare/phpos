@@ -1,0 +1,8 @@
+# Login shells show the message of the day, as login(1) would.
+case $- in *i*) [ -r /etc/motd ] && cat /etc/motd ;; esac
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export HOME=/root
+export PS1='\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
+cd "$HOME"
+alias ls='ls --color=auto'
+alias ll='ls -l'

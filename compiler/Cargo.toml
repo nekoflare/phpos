@@ -1,0 +1,36 @@
+[package]
+name = "aphp"
+version = "0.1.0"
+edition = "2024"
+description = "aPHP — AOT compiler for PHP"
+license = "MIT"
+repository = "https://github.com/user/aphp"
+
+[dependencies]
+# LLVM bindings
+inkwell = { git = "https://github.com/TheDan64/inkwell", branch = "master", features = ["llvm23-1", "target-all"] }
+
+# CLI
+clap = { version = "4.5", features = ["derive"] }
+
+# Error handling
+anyhow = "1.0"
+thiserror = "2.0"
+
+# Serialization (config, debug info)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+# Misc
+miette = { version = "7.0", features = ["fancy"] }
+dirs = "5.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

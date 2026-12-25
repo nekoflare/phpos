@@ -1,0 +1,7 @@
+# The compiler makes these of the .c files, for the CPU it runs on.
+/compiler/runtime/*.bc
+
+/example-project/bench/bench
+/example-project/bench/bench_danger
+/example-project/demo/main
+/example-project/someapp/build/

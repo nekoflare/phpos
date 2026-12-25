@@ -1,0 +1,68 @@
+../compiler/target/debug/aphp compile demo/main.php -o demo/main -O 3
+[2m2026-09-14T11:09:29.722259Z[0m [32m INFO[0m [2maphp::cli[0m[2m:[0m Target: native
+[2m2026-09-14T11:09:29.722290Z[0m [32m INFO[0m [2maphp::cli[0m[2m:[0m Output: "demo/main"
+Compiled demo/main
+6
+5
+4
+8
+1
+0
+42
+99
+25
+4
+1
+144
+5050
+152
+3628800
+385
+hello world
+aPHP AOT compiler
+2
+10
+13
+5
+0
+hello world
+11
+1
+2
+3
+0
+10
+0
+20
+0
+30
+0
+99
+0
+100
+200
+400
+4
+3
+1
+10
+20
+30
+0
+0
+16
+0
+15
+55
+120
+37
+10
+10
+5
+12
+17
+8
+16
+42
+99
+exit code: 0

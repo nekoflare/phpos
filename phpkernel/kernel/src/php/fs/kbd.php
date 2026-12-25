@@ -147,6 +147,9 @@ function kbd_extended(int $code, bool $rel): void
 
 function kbd_scancode(int $sc): void
 {
+    if (evdev_kbd_scancode($sc)) {
+        return;
+    }
     if ($sc == 0xE0) {
         Kbd::$e0 = true;
         return;
@@ -214,6 +217,8 @@ function kbd_poll(): void
         $b = inb(KBC_DATA);
         if (($s & 0x20) == 0) {     // not from the mouse port
             kbd_scancode($b);
+        } else if (Ev::$mouse) {
+            mouse_byte($b);
         }
         $i++;
     }

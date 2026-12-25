@@ -112,9 +112,11 @@ final class Cpu
 // IRQ 0 timer, 1 keyboard, 4 COM1.
 function pic_unmask(): void
 {
-    lapic_disable();
-    outb(0x21, 0xFF & ~(1 | 2 | 16));
-    outb(0xA1, 0xFF);
+    if (Smp::$n == 1) {
+        lapic_disable();   // with several CPUs, LINT0 carries ExtINT (smp.c)
+    }
+    outb(0x21, 0xFF & ~(1 | 2 | 4 | 16));   // 2: the cascade
+    outb(0xA1, 0xFF & ~16);                 // IRQ 12: PS/2 mouse
 }
 
 function fpu_init(): void

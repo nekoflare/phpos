@@ -301,6 +301,14 @@ function fd_poll(int $fd): int
     if ($of == 0) {
         return POLLNVAL;
     }
+    return of_poll($of);
+}
+
+function of_poll(int $of): int
+{
+    if (rd64($of + OF_KIND) != 0) {
+        return kobj_poll($of);
+    }
     $p = rd64($of + OF_PIPE);
     if ($p != 0) {
         $acc = rd64($of + OF_FLAGS) & O_ACCMODE;
@@ -326,7 +334,7 @@ function fd_poll(int $fd): int
     $ino = rd64($of + OF_INO);
     if (ino_dev($ino) == DEV_TTY) {
         $r = POLLOUT | POLLWRNORM;
-        if (tty_readable()) {
+        if (tty_readable(Tty::$con)) {
             $r |= POLLIN | POLLRDNORM;
         }
         return $r;

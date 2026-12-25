@@ -35,13 +35,38 @@ const FRAME_SIZE = 176;
         syscall_dispatch($f);
         return;
     }
-    if ($vec >= 32 && $vec < 48) {
-        irq($vec - 32, $user);
-    } else if ($vec == 14 && $user) {
-        $addr = read_cr2();
-        if ((rd64($f + F_ERR) & 1) != 0 || !fault_in(Proc::$pml4, $addr)) {
-            force_signal(SIGSEGV, $addr);
+    if ($vec == VEC_TIMER) {
+        ap_tick($user);
+    } else if ($vec == VEC_RESCHED) {
+        // Woken from idle, or kicked to notice a signal or an affinity change.
+        if ($user && !task_allowed(Sched::$cur, Smp::$cpu)) {
+            schedule();
         }
+    } else if ($vec >= 32 && $vec < 48) {
+        irq($vec - 32, $user);
+    } else if ($vec == 14) {
+        $addr = read_cr2();
+        $write = (rd64($f + F_ERR) & 2) != 0;
+        if ($addr >= 0 && $addr < USER_TOP && Proc::$mm != 0 && mm_fault($addr, $write)) {
+            return;   // resolved: retry the access
+        }
+        if (!$user) {
+            if ($addr >= 0 && $addr < USER_TOP && Proc::$mm != 0) {
+                // A bad user pointer the syscall didn't check: Linux would
+                // return EFAULT; without fixup tables, kill the process.
+                klog("");
+                kputz(Proc::$exe);
+                kputs(": kernel access to bad user address ");
+                kput_hex($addr);
+                kputs(" at ");
+                kput_hex(rd64($f + F_RIP));
+                kputs("\n");
+                group_exit(SIGSEGV);
+            }
+            kernel_fault($f);
+            return;
+        }
+        force_signal(SIGSEGV, $addr);
     } else if ($vec < 32) {
         if (!$user) {
             kernel_fault($f);
@@ -63,6 +88,12 @@ function irq(int $line, bool $user): void
         return;
     }
     if ($line == 1 || $line == 4) {
+        outb(0x20, 0x20);
+        tty_rx_poll();
+        return;
+    }
+    if ($line == 12) {
+        outb(0xA0, 0x20);
         outb(0x20, 0x20);
         tty_rx_poll();
         return;

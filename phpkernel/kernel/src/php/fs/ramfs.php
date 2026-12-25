@@ -16,7 +16,7 @@ const S_IFLNK = 0xA000;
 const S_IFCHR = 0x2000;
 
 const INODE_SIZE = 64;
-const MAX_INODES = 4096;
+const MAX_INODES = 16384;
 
 final class Ramfs
 {
@@ -230,13 +230,24 @@ function ramfs_init(): void
     ramfs_ensure("dev", S_IFDIR | 0x1ED, 0);
     ramfs_ensure("dev/console", S_IFCHR | 0x180, (5 << 8) | 1);
     ramfs_ensure("dev/tty", S_IFCHR | 0x1B6, (5 << 8) | 0);
+    ramfs_ensure("dev/ptmx", S_IFCHR | 0x1B6, (5 << 8) | 2);
+    ramfs_ensure("dev/pts", S_IFDIR | 0x1ED, 0);
+    ramfs_ensure("dev/pts/ptmx", S_IFCHR, (5 << 8) | 2);
     ramfs_ensure("dev/null", S_IFCHR | 0x1B6, (1 << 8) | 3);
     ramfs_ensure("dev/zero", S_IFCHR | 0x1B6, (1 << 8) | 5);
     ramfs_ensure("dev/random", S_IFCHR | 0x1B6, (1 << 8) | 8);
     ramfs_ensure("dev/urandom", S_IFCHR | 0x1B6, (1 << 8) | 9);
+    ramfs_ensure("dev/shm", S_IFDIR | 0x3FF, 0);     // 1777
+    ramfs_ensure("dev/dri", S_IFDIR | 0x1ED, 0);
+    ramfs_ensure("dev/dri/card0", S_IFCHR | 0x1B6, 226 << 8);
+    ramfs_ensure("dev/input", S_IFDIR | 0x1ED, 0);
+    ramfs_ensure("dev/input/event0", S_IFCHR | 0x1B0, (13 << 8) | 64);
+    ramfs_ensure("dev/input/event1", S_IFCHR | 0x1B0, (13 << 8) | 65);
     ramfs_ensure("tmp", S_IFDIR | 0x3FF, 0);         // 1777
     ramfs_ensure("proc", S_IFDIR | 0x16D, 0);
+    ramfs_ensure("sys", S_IFDIR | 0x16D, 0);
     ramfs_ensure("proc/self", S_IFDIR | 0x16D, 0);
     ramfs_ensure("proc/self/exe", S_IFLNK | 0x1FF, 0);
+    ramfs_ensure("proc/self/fd", S_IFDIR | 0x16D, 0);
     procfs_init();
 }

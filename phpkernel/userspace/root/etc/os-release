@@ -1,0 +1,5 @@
+NAME="PHP OS"
+PRETTY_NAME="PHP OS (phpkernel)"
+ID=phpos
+ANSI_COLOR="0;35"
+HOME_URL="https://php.net/"

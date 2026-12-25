@@ -11,6 +11,8 @@ const PTE_P = 0x1;
 const PTE_W = 0x2;
 const PTE_U = 0x4;
 const PTE_PS = 0x80;
+const PTE_NOREF = 0x200;   // AVL: device/frame-buffer page, not refcounted
+const PTE_SHARED = 0x400;  // AVL: MAP_SHARED page, never copy-on-write
 const PTE_ADDR = 0x000FFFFFFFFFF000;
 const USER_TOP = 0x800000000000;
 
@@ -107,7 +109,9 @@ function vmm_unmap(int $pml4, int $va): void
     }
     wr64($pte, 0);
     invlpg($va);
-    pmm_free($e & PTE_ADDR);
+    if (($e & PTE_NOREF) == 0) {
+        page_put($e & PTE_ADDR);
+    }
 }
 
 // Back [start, end) with fresh zeroed user pages, leaving pages that are
@@ -138,6 +142,7 @@ function vmm_free_range(int $pml4, int $start, int $end): void
         vmm_unmap($pml4, $va);
         $va += PAGE;
     }
+    smp_tlb_shootdown($pml4);
 }
 
 function page_up(int $v): int
@@ -151,6 +156,8 @@ function page_down(int $v): int
 }
 
 // Can the kernel access [addr, addr+len) in the current user space?
+// Faults the pages in; writable mappings are made writable (copy-on-write
+// broken) since the caller may be about to write.
 function user_ok(int $addr, int $len): bool
 {
     if ($addr < 0 || $len < 0 || $addr + $len > USER_TOP || $addr + $len < $addr) {
@@ -162,8 +169,13 @@ function user_ok(int $addr, int $len): bool
     $va = page_down($addr);
     $end = $addr + $len;
     while ($va < $end) {
-        if (!vmm_is_mapped(Proc::$pml4, $va)) {
-            if (!fault_in(Proc::$pml4, $va)) {
+        $pte = vmm_pte(Proc::$pml4, $va, false);
+        $e = 0;
+        if ($pte != 0) {
+            $e = rd64($pte);
+        }
+        if (($e & PTE_P) == 0 || ($e & PTE_W) == 0) {
+            if (!mm_fault_user($va)) {
                 return false;
             }
         }
@@ -174,9 +186,9 @@ function user_ok(int $addr, int $len): bool
 
 // ---- whole address spaces (fork, exec, exit) ------------------------------
 
-// Deep copy of one user page-table level: $level 3 = PDPT, 2 = PD, 1 = PT.
-// Leaf pages are copied eagerly (no copy-on-write yet). Returns the new
-// table's phys, or 0 when out of memory.
+// Copy of one user page-table level for fork: $level 3 = PDPT, 2 = PD,
+// 1 = PT. Leaf pages are shared: private writable ones become read-only
+// in both spaces (copy-on-write). Returns the new table's phys, or 0.
 function vmm_copy_table(int $src, int $level): int
 {
     $dst = pmm_alloc();
@@ -189,20 +201,23 @@ function vmm_copy_table(int $src, int $level): int
     while ($i < 512) {
         $e = rd64($s + $i * 8);
         if (($e & PTE_P) != 0) {
-            $n = 0;
             if ($level == 1) {
-                $n = pmm_alloc();
-                if ($n != 0) {
-                    kmemcpy(phys_to_virt($n), phys_to_virt($e & PTE_ADDR), PAGE);
+                if (($e & PTE_NOREF) == 0) {
+                    page_get($e & PTE_ADDR);
                 }
+                if (($e & (PTE_SHARED | PTE_NOREF)) == 0 && ($e & PTE_W) != 0) {
+                    $e = $e & ~PTE_W;
+                    wr64($s + $i * 8, $e);
+                }
+                wr64($d + $i * 8, $e);
             } else {
                 $n = vmm_copy_table($e & PTE_ADDR, $level - 1);
+                if ($n == 0) {
+                    vmm_free_table($dst, $level);
+                    return 0;
+                }
+                wr64($d + $i * 8, $n | ($e & 0xFFF));
             }
-            if ($n == 0) {
-                vmm_free_table($dst, $level);
-                return 0;
-            }
-            wr64($d + $i * 8, $n | ($e & 0xFFF));
         }
         $i++;
     }
@@ -218,7 +233,9 @@ function vmm_free_table(int $t, int $level): void
         $e = rd64($v + $i * 8);
         if (($e & PTE_P) != 0) {
             if ($level == 1) {
-                pmm_free($e & PTE_ADDR);
+                if (($e & PTE_NOREF) == 0) {
+                    page_put($e & PTE_ADDR);
+                }
             } else {
                 vmm_free_table($e & PTE_ADDR, $level - 1);
             }
@@ -250,6 +267,8 @@ function vmm_clone(int $src): int
         }
         $i++;
     }
+    write_cr3(read_cr3() & PTE_ADDR); // parent PTEs lost their W bits
+    smp_tlb_shootdown($src);           // ... in its other threads' TLBs too
     return $dst;
 }
 

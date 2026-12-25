@@ -104,3 +104,23 @@
 #[Extern] function lapic_disable(): void {}
 #[Extern] function cpu_ident(clong $vendor, clong $brand): void {}
 #[Extern] function klog_ring_addr(): clong {}
+
+// multiprocessing (smp.c)
+#[Extern] function cpu_id(): clong {}
+#[Extern] function smp_ncpu(): clong {}
+#[Extern] function smp_cur(clong $c): clong {}
+#[Extern] function smp_set_cur(clong $c, clong $t): void {}
+#[Extern] function smp_online(clong $c): clong {}
+#[Extern] function smp_apic_id(clong $c): clong {}
+#[Extern] function smp_prepare(clong $kcr3, clong $tsc_hz): clong {}
+#[Extern] function smp_start_ap(clong $c, clong $stack_top): void {}
+#[Extern] function smp_ap_lapic(): void {}
+#[Extern] function smp_set_online(clong $c): void {}
+#[Extern] function smp_idle_halt(clong $c): void {}
+#[Extern] function smp_kick_idle(clong $n): void {}
+#[Extern] function smp_kick_cpu(clong $c): void {}
+#[Extern] function smp_tlb_shootdown(clong $pml4): void {}
+#[Extern] function smp_kgen_bump(): void {}
+#[Extern] function idle_entry_addr(): clong {}
+#[Extern] function vdso_image(): clong {}
+#[Extern] function vdso_image_size(): clong {}

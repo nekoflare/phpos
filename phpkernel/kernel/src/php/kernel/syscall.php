@@ -17,6 +17,55 @@ final class Sys
     public static bool $noret = false; // rt_sigreturn: rax was restored, keep it
     public static int $hostname = 0;
     public static int $hostlen = 0;
+    public static int $trace = 0;    // thread group whose syscalls are logged (ktrace)
+}
+
+// Which argument of syscall $nr is a path (0-based), or -1.
+function trace_path_arg(int $nr): int
+{
+    switch ($nr) {
+        case 2: case 4: case 6: case 21: case 59: case 89: case 137: case 80: case 83: case 87: case 84:
+            return 0;
+        case 257: case 262: case 267: case 269: case 332: case 439: case 258: case 263: case 322:
+            return 1;
+    }
+    return -1;
+}
+
+function trace_syscall(int $nr, int $a0, int $a1, int $a2, int $a3, int $r): void
+{
+    kputs("[");
+    kput_dec(rd64(Sched::$cur + T_PID));
+    kputs("] ");
+    kput_dec($nr);
+    kputs("(");
+    kput_hex($a0);
+    kputs(", ");
+    kput_hex($a1);
+    kputs(", ");
+    kput_hex($a2);
+    kputs(", ");
+    kput_hex($a3);
+    kputs(")");
+    $pa = trace_path_arg($nr);
+    if ($pa >= 0) {
+        $u = $pa == 0 ? $a0 : $a1;
+        if ($u > 0 && $u < USER_TOP) {
+            $n = copy_user_path($u, Path::$src);
+            if ($n >= 0) {
+                kputs(" \"");
+                kputmem(Path::$src, $n);
+                kputs("\"");
+            }
+        }
+    }
+    kputs(" = ");
+    if ($r < 0 && $r >= -4095) {
+        kput_dec($r);
+    } else {
+        kput_hex($r);
+    }
+    kputs("\n");
 }
 
 function syscall_init_state(): void
@@ -89,6 +138,19 @@ function int_args(int $nr): int
         case 138: return 1;
         case 157: return 1;
         case 158: return 1;
+        case 140: return 3;
+        case 141: return 7;
+        case 142: return 1;
+        case 143: return 1;
+        case 144: return 3;
+        case 145: return 1;
+        case 146: return 1;
+        case 147: return 1;
+        case 148: return 1;
+        case 203: return 3;
+        case 204: return 3;
+        case 314: return 1;
+        case 315: return 1;
         case 166: return 2;
         case 169: return 7;
         case 200: return 3;
@@ -106,6 +168,39 @@ function int_args(int $nr): int
         case 302: return 3;
         case 318: return 4;
         case 439: return 13;
+        case 247: return 11;
+        case 41: return 7;
+        case 42: return 5;
+        case 43: return 1;
+        case 44: return 41;
+        case 45: return 9;
+        case 46: return 5;
+        case 47: return 5;
+        case 48: return 3;
+        case 49: return 5;
+        case 50: return 3;
+        case 51: return 1;
+        case 52: return 1;
+        case 53: return 7;
+        case 54: return 23;
+        case 55: return 7;
+        case 291: return 1;
+        case 213: return 1;
+        case 233: return 7;
+        case 232: return 13;
+        case 281: return 13;
+        case 441: return 5;
+        case 284: return 1;
+        case 290: return 3;
+        case 283: return 3;
+        case 286: return 3;
+        case 285: return 3;
+        case 287: return 1;
+        case 282: return 1;
+        case 289: return 9;
+        case 288: return 9;
+        case 319: return 2;
+        case 332: return 13;
     }
     return 0;
 }
@@ -138,6 +233,9 @@ function syscall_dispatch(int $f): void
         }
     }
     $r = do_syscall($f, $nr, $a0, $a1, $a2, $a3, $a4, $a5);
+    if (Sys::$trace != 0 && rd64(Sched::$cur + T_TGID) == Sys::$trace) {
+        trace_syscall($nr, $a0, $a1, $a2, $a3, $r);
+    }
     if (Sys::$noret) {
         Sys::$noret = false;
         do_signal($f, -1, 0);
@@ -175,8 +273,10 @@ function do_syscall(int $f, int $nr, int $a0, int $a1, int $a2, int $a3, int $a4
         case 22: return sys_pipe2($a0, 0);
         case 23: return sys_select($a0, $a1, $a2, $a3, $a4);
         case 24: schedule(); return 0;                      // sched_yield
-        case 25: return -ENOMEM;                            // mremap: glibc falls back to copy
-        case 28: return 0;                                  // madvise
+        case 25: return sys_mremap($a0, $a1, $a2, $a3, $a4);
+        case 26: return 0;                                  // msync: memory is the file
+        case 27: return sys_mincore($a0, $a1, $a2);
+        case 28: return sys_madvise($a0, $a1, $a2);
         case 32: return fd_dup_min($a0, 0, false);          // dup
         case 33: return sys_dup2($a0, $a1);
         case 34: return sys_pause();
@@ -186,7 +286,41 @@ function do_syscall(int $f, int $nr, int $a0, int $a1, int $a2, int $a3, int $a4
         case 38: return sys_setitimer($a0, $a1, $a2);
         case 39: return Proc::$pid;                         // getpid
         case 40: return -EINVAL;                            // sendfile: callers fall back to read/write
-        case 41: return -97;                                // socket: EAFNOSUPPORT, no networking
+        case 1000:                          // phpkernel: trace this thread group
+            Sys::$trace = $a0;
+            return 0;
+        case 247: return sys_waitid($a0, $a1, $a2, $a3, $a4);
+        case 41: return sys_socket($a0, $a1, $a2);
+        case 42: return sys_connect($a0, $a1, $a2);
+        case 43: return sys_accept4($a0, $a1, $a2, 0);
+        case 44: return sys_sendto($a0, $a1, $a2, $a3, $a4, $a5);
+        case 45: return sys_recvfrom($a0, $a1, $a2, $a3, $a4, $a5);
+        case 46: return sys_sendmsg($a0, $a1, $a2);
+        case 47: return sys_recvmsg($a0, $a1, $a2);
+        case 48: return sys_shutdown($a0, $a1);
+        case 49: return sys_bind($a0, $a1, $a2);
+        case 50: return sys_listen($a0, $a1);
+        case 51: return sys_getsockname($a0, $a1, $a2);
+        case 52: return sys_getpeername($a0, $a1, $a2);
+        case 53: return sys_socketpair($a0, $a1, $a2, $a3);
+        case 54: return sys_setsockopt($a0, $a1, $a2, $a3, $a4);
+        case 55: return sys_getsockopt($a0, $a1, $a2, $a3, $a4);
+        case 213: return sys_epoll_create1(0);
+        case 291: return sys_epoll_create1($a0);
+        case 233: return sys_epoll_ctl($a0, $a1, $a2, $a3);
+        case 232: return sys_epoll_pwait($a0, $a1, $a2, $a3, 0, 0);
+        case 281: return sys_epoll_pwait($a0, $a1, $a2, $a3, $a4, $a5);
+        case 441: return sys_epoll_pwait2($a0, $a1, $a2, $a3, $a4, $a5);
+        case 284: return sys_eventfd2($a0, 0);
+        case 290: return sys_eventfd2($a0, $a1);
+        case 283: return sys_timerfd_create($a0, $a1);
+        case 286: return sys_timerfd_settime($a0, $a1, $a2, $a3);
+        case 287: return sys_timerfd_gettime($a0, $a1);
+        case 282: return sys_signalfd4($a0, $a1, $a2, 0);
+        case 289: return sys_signalfd4($a0, $a1, $a2, $a3);
+        case 288: return sys_accept4($a0, $a1, $a2, $a3);
+        case 319: return sys_memfd_create($a0, $a1);
+        case 332: return sys_statx($a0, $a1, $a2, $a3, $a4);
         case 56: return do_fork($f, $a0, $a1, $a2, $a3, $a4); // clone
         case 57: return do_fork($f, SIGCHLD, 0, 0, 0, 0);   // fork
         case 58: return do_fork($f, CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0); // vfork
@@ -201,6 +335,7 @@ function do_syscall(int $f, int $nr, int $a0, int $a1, int $a2, int $a3, int $a4
         case 75: return fd_valid($a0) ? 0 : -EBADF;        // fdatasync
         case 76: return sys_truncate($a0, $a1);
         case 77: return sys_ftruncate($a0, $a1);
+        case 285: return sys_fallocate($a0, $a1, $a2, $a3);
         case 79: return sys_getcwd($a0, $a1);
         case 80: return sys_chdir($a0);
         case 81: return sys_fchdir($a0);
@@ -250,6 +385,15 @@ function do_syscall(int $f, int $nr, int $a0, int $a1, int $a2, int $a3, int $a4
         case 133: return sys_mknodat(AT_FDCWD, $a0, $a1, $a2);
         case 137: return sys_statfs($a0, $a1);
         case 138: return sys_fstatfs($a0, $a1);
+        case 140: return sys_getpriority($a0, $a1);
+        case 141: return sys_setpriority($a0, $a1, $a2);
+        case 142: return sys_sched_setparam($a0, $a1);
+        case 143: return sys_sched_getparam($a0, $a1);
+        case 144: return sys_sched_setscheduler($a0, $a1, $a2);
+        case 145: return sys_sched_getscheduler($a0);
+        case 146: return sys_sched_prio_max($a0);
+        case 147: return sys_sched_prio_min($a0);
+        case 148: return sys_sched_rr_get_interval($a0, $a1);
         case 157: return sys_prctl($a0, $a1, $a2, $a3, $a4);
         case 158: return sys_arch_prctl($a0, $a1);
         case 162: return 0;                                 // sync
@@ -257,16 +401,18 @@ function do_syscall(int $f, int $nr, int $a0, int $a1, int $a2, int $a3, int $a4
         case 166: return sys_umount2($a0, $a1);
         case 169: return sys_reboot($a0, $a1, $a2);
         case 170: return sys_sethostname($a0, $a1);
-        case 186: return Proc::$pid;                        // gettid
-        case 200: return sys_kill($a0, $a1);                // tkill
+        case 186: return rd64(Sched::$cur + T_PID);         // gettid
+        case 200: return sys_tgkill(-1, $a0, $a1);          // tkill
         case 201: return sys_time($a0);
-        case 202: return sys_futex($a0, $a1, $a2);
+        case 202: return sys_futex($a0, $a1, $a2, $a3, $a4, $a5);
+        case 203: return sys_sched_setaffinity($a0, $a1, $a2);
+        case 204: return sys_sched_getaffinity($a0, $a1, $a2);
         case 217: return vfs_getdents64($a0, $a1, $a2);
-        case 218: wr64(Sched::$cur + T_CTID, $a0); return Proc::$pid; // set_tid_address
+        case 218: wr64(Sched::$cur + T_CTID, $a0); return rd64(Sched::$cur + T_PID); // set_tid_address
         case 228: return sys_clock_gettime($a0, $a1);
         case 229: return sys_clock_getres($a0, $a1);
         case 230: return sys_clock_nanosleep($a0, $a1, $a2, $a3);
-        case 231: proc_exit(($a0 & 0xFF) << 8); return 0;   // exit_group
+        case 231: group_exit(($a0 & 0xFF) << 8); return 0;  // exit_group
         case 234: return sys_tgkill($a0, $a1, $a2);
         case 235: return sys_utimes($a0, $a1);
         case 257: return sys_openat($a0, $a1, $a2, $a3);
@@ -289,6 +435,9 @@ function do_syscall(int $f, int $nr, int $a0, int $a1, int $a2, int $a3, int $a4
         case 293: return sys_pipe2($a0, $a1);
         case 302: return sys_prlimit($a0, $a1, $a2, $a3);
         case 306: return 0;                                 // syncfs
+        case 309: return sys_getcpu($a0, $a1);
+        case 314: return sys_sched_setattr($a0, $a1, $a2);
+        case 315: return sys_sched_getattr($a0, $a1, $a2, $a3);
         case 316: return sys_renameat2($a0, $a1, $a2, $a3, $a4);
         case 318: return sys_getrandom($a0, $a1, $a2);
         case 334: return -ENOSYS;                           // rseq: glibc copes
@@ -338,7 +487,7 @@ function sys_openat(int $dirfd, int $upath, int $flags, int $mode): int
     if (($flags & O_CREAT) != 0 && ($flags & O_EXCL) != 0) {
         return -EEXIST;
     }
-    if (ino_is($ino, S_IFLNK)) {
+    if (ino_is($ino, S_IFLNK) && ($flags & O_PATH) == 0) {
         return -ELOOP; // O_NOFOLLOW on a symlink
     }
     return vfs_open($ino, $flags);
@@ -396,7 +545,23 @@ function sys_readlinkat(int $dirfd, int $upath, int $buf, int $size): int
     if ($size <= 0) {
         return -EINVAL;
     }
-    $ino = resolve_user($dirfd, $upath, false);
+    if (!user_ok($upath, 1)) {
+        return -EFAULT;
+    }
+    $ino = 0;
+    if (rd8($upath) == 0) {
+        // Empty path: the symlink an O_PATH descriptor refers to.
+        if ($dirfd == AT_FDCWD) {
+            return -ENOENT;
+        }
+        $ino = fd_ino($dirfd);
+        if ($ino < 0) {
+            return -EBADF;
+        }
+        Path::$ptask = Sched::$cur;
+    } else {
+        $ino = resolve_user($dirfd, $upath, false);
+    }
     if ($ino < 0) {
         return $ino;
     }
@@ -478,8 +643,12 @@ function sys_ioctl(int $fd, int $req, int $arg): int
         }
         return 0;
     }
+    $of = fd_file($fd);
+    if (rd64($of + OF_KIND) != 0) {
+        return kobj_ioctl($of, $req, $arg);
+    }
     if (ino_dev($ino) == DEV_TTY) {
-        return tty_ioctl($req, $arg);
+        return tty_ioctl(Tty::$con, $req, $arg, false);
     }
     if (ino_dev($ino) == DEV_RANDOM) {
         return random_ioctl($req, $arg);
@@ -549,8 +718,14 @@ function sys_fcntl(int $fd, int $cmd, int $arg): int
         wr16($arg, 2);    // F_UNLCK: nobody else holds locks
         return 0;
     }
-    if ($cmd == F_SETLK || $cmd == F_SETLKW) {
+    if ($cmd == F_SETLK || $cmd == F_SETLKW || $cmd == 37 || $cmd == 38) {
+        return 0;     // (also F_OFD_SETLK/SETLKW)
+    }
+    if ($cmd == 1033 || $cmd == 1034) {   // F_ADD_SEALS / F_GET_SEALS
         return 0;
+    }
+    if ($cmd == 1031 || $cmd == 1032) {   // F_SETPIPE_SZ / F_GETPIPE_SZ
+        return PIPE_SIZE;
     }
     return -EINVAL;
 }
@@ -599,108 +774,6 @@ function sys_fchdir(int $fd): int
 }
 
 // ---- memory ----------------------------------------------------------
-
-function sys_brk(int $addr): int
-{
-    if ($addr < Proc::$brk_start || $addr >= MMAP_TOP - 0x10000000) {
-        return Proc::$brk;
-    }
-    $old_top = page_up(Proc::$brk);
-    $new_top = page_up($addr);
-    if ($new_top > $old_top) {
-        if (!vmm_alloc_range(Proc::$pml4, $old_top, $new_top)) {
-            return Proc::$brk;
-        }
-    } else if ($new_top < $old_top) {
-        vmm_free_range(Proc::$pml4, $new_top, $old_top);
-    }
-    Proc::$brk = $addr;
-    return $addr;
-}
-
-function sys_mmap(int $addr, int $len, int $prot, int $flags, int $fd, int $off): int
-{
-    if ($len <= 0 || ($off & 0xFFF) != 0) {
-        return -EINVAL;
-    }
-    $type = $flags & 3;
-    if ($type != MAP_PRIVATE && $type != MAP_SHARED) {
-        return -EINVAL;
-    }
-    $len = page_up($len);
-    if ($len <= 0 || $len > MMAP_TOP) {
-        return -ENOMEM;
-    }
-    $ino = -1;
-    if (($flags & MAP_ANONYMOUS) == 0) {
-        $ino = fd_ino($fd);
-        if ($ino < 0) {
-            return -EBADF;
-        }
-        if (!ino_is($ino, S_IFREG) && ino_dev($ino) != DEV_ZERO) {
-            return -ENODEV;
-        }
-    }
-    $fixed = ($flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
-    $va = 0;
-    if ($fixed) {
-        if (($addr & 0xFFF) != 0 || $addr < 0x10000 || $addr + $len > USER_TOP) {
-            return -EINVAL;
-        }
-        $va = $addr;
-        if (($flags & MAP_FIXED_NOREPLACE) != 0) {
-            $p = $va;
-            while ($p < $va + $len) {
-                if (vmm_is_mapped(Proc::$pml4, $p)) {
-                    return -EEXIST;
-                }
-                $p += PAGE;
-            }
-        }
-        vmm_free_range(Proc::$pml4, $va, $va + $len); // MAP_FIXED replaces
-    } else {
-        $va = Proc::$mmap_next - $len;
-        if ($va < Proc::$brk_start + 0x10000000) {
-            return -ENOMEM;
-        }
-        Proc::$mmap_next = $va;
-    }
-    if (!vmm_alloc_range(Proc::$pml4, $va, $va + $len)) {
-        vmm_free_range(Proc::$pml4, $va, $va + $len);
-        return -ENOMEM;
-    }
-    if ($ino >= 0 && ino_is($ino, S_IFREG)) {
-        // Private copy of the file contents (MAP_SHARED of a read-only
-        // file is indistinguishable from a copy).
-        $size = ino_size($ino);
-        if ($off < $size) {
-            $n = $size - $off;
-            if ($n > $len) {
-                $n = $len;
-            }
-            kmemcpy($va, ino_data($ino) + $off, $n);
-        }
-    }
-    return $va;
-}
-
-function sys_munmap(int $addr, int $len): int
-{
-    if (($addr & 0xFFF) != 0 || $len <= 0 || $addr < 0 || $addr + $len > USER_TOP) {
-        return -EINVAL;
-    }
-    vmm_free_range(Proc::$pml4, $addr, page_up($addr + $len));
-    return 0;
-}
-
-function sys_mprotect(int $addr, int $len, int $prot): int
-{
-    if (($addr & 0xFFF) != 0) {
-        return -EINVAL;
-    }
-    // Pages are always RW (and executable); protections aren't enforced yet.
-    return 0;
-}
 
 // ---- process / system ------------------------------------------------
 
@@ -881,24 +954,6 @@ function sys_getrandom(int $buf, int $len, int $flags): int
     return $len;
 }
 
-function sys_futex(int $uaddr, int $op, int $val): int
-{
-    $cmd = $op & 0x7F;
-    if ($cmd == 1) {              // FUTEX_WAKE: nobody else to wake
-        return 0;
-    }
-    if ($cmd == 0 || $cmd == 9) { // FUTEX_WAIT(_BITSET)
-        if (!user_ok($uaddr, 4)) {
-            return -EFAULT;
-        }
-        if (rd32($uaddr) != ($val & 0xFFFFFFFF)) {
-            return -EAGAIN;
-        }
-        // Single-threaded: waiting would deadlock forever.
-        return -EAGAIN;
-    }
-    return -ENOSYS;
-}
 
 // ---- time ------------------------------------------------------------
 

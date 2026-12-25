@@ -1,0 +1,17 @@
+#!/usr/bin/openrc-run
+# phpkernel has no udevd: its device set is fixed, so the udev database
+# that libudev users (libinput, wlroots) read is installed ready-made.
+
+description="Installs the static udev device database in /run/udev."
+
+depend()
+{
+	need bootmisc
+}
+
+start()
+{
+	ebegin "Installing the udev database"
+	mkdir -p /run/udev && cp -a /usr/lib/phpkernel/udev-db/. /run/udev/
+	eend $?
+}

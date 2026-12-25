@@ -1,0 +1,23 @@
+#!/bin/sh
+# Starts the labwc Wayland compositor on /dev/dri/card0.
+# Alt+Esc quits back to the shell; Super+Return opens a terminal, Super+D
+# the application launcher.
+export XDG_RUNTIME_DIR=/run/user/0
+mkdir -p "$XDG_RUNTIME_DIR" /dev/shm /tmp/.cache
+chmod 700 "$XDG_RUNTIME_DIR"
+unset WAYLAND_DISPLAY DISPLAY
+export HOME="${HOME:-/root}"
+export LANG="${LANG:-C.UTF-8}"
+export XDG_CACHE_HOME=/tmp/.cache
+export LIBSEAT_BACKEND=noop
+# Renderer: wlroots picks GLES2 (Mesa llvmpipe via kms_swrast) and falls
+# back to pixman; WLR_RENDERER=pixman|gles2 forces one. wlroots refuses a
+# software GL driver unless told otherwise, as on any GPU-less Linux box.
+export WLR_RENDERER_ALLOW_SOFTWARE=1
+export WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}"
+export WLR_DRM_DEVICES=/dev/dri/card0
+export WLR_NO_HARDWARE_CURSORS=1
+export WLR_DRM_NO_ATOMIC=1
+export WLR_DRM_NO_MODIFIERS=1
+export XKB_DEFAULT_LAYOUT="${XKB_DEFAULT_LAYOUT:-us}"
+exec labwc "$@"

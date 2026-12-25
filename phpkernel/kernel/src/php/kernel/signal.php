@@ -58,11 +58,13 @@ final class Sig
 {
     public static int $tmp = 0;       // scratch sigset
     public static int $fpsize = 512;
+    public static int $none = 0;      // zeroed sigaction for exited tasks
 }
 
 function signal_init(): void
 {
     Sig::$tmp = kpage_alloc(1);
+    Sig::$none = kpage_alloc(1);
     Sig::$fpsize = fpu_area_size();
 }
 
@@ -107,7 +109,11 @@ function sigset_andnot(int $dst, int $src): void
 
 function sigact(int $t, int $sig): int
 {
-    return $t + T_SIGACT + ($sig - 1) * 32;
+    $h = rd64($t + T_SIGHAND);
+    if ($h == 0) {
+        return Sig::$none;      // exited: reads as SIG_DFL
+    }
+    return $h + ($sig - 1) * 32;
 }
 
 // 0 terminate, 1 ignore, 2 stop, 3 continue.
@@ -143,7 +149,7 @@ function sig_ignored(int $t, int $sig): bool
             return true;
         }
         // init only receives signals it has handlers for.
-        if (rd64($t + T_PID) == 1) {
+        if (rd64($t + T_TGID) == 1) {
             return true;
         }
     }
@@ -152,7 +158,41 @@ function sig_ignored(int $t, int $sig): bool
 
 // ---- sending -------------------------------------------------------------
 
+// Process-directed: any thread of $t's group that doesn't block $sig
+// (preferring $t itself) gets it.
 function send_signal(int $t, int $sig): void
+{
+    if ($sig > 0 && $sig <= 64 && sigbit($t + T_MASK, $sig)) {
+        $g = rd64($t + T_TGID);
+        $i = 0;
+        while ($i < NR_TASKS) {
+            $o = task_rec($i);
+            $s = rd64($o + T_STATE);
+            if ($o != $t && $s != TASK_FREE && $s != TASK_ZOMBIE && rd64($o + T_TGID) == $g && !sigbit($o + T_MASK, $sig)) {
+                send_signal_thread($o, $sig);
+                return;
+            }
+            $i++;
+        }
+    }
+    if (rd64($t + T_STATE) == TASK_ZOMBIE && rd64($t + T_PID) == rd64($t + T_TGID)) {
+        // A zombie leader whose threads live on: hand it to one of them.
+        $g = rd64($t + T_TGID);
+        $i = 0;
+        while ($i < NR_TASKS) {
+            $o = task_rec($i);
+            $s = rd64($o + T_STATE);
+            if ($s != TASK_FREE && $s != TASK_ZOMBIE && rd64($o + T_TGID) == $g) {
+                send_signal_thread($o, $sig);
+                return;
+            }
+            $i++;
+        }
+    }
+    send_signal_thread($t, $sig);
+}
+
+function send_signal_thread(int $t, int $sig): void
 {
     if ($sig <= 0 || $sig > 64) {
         return;
@@ -168,7 +208,7 @@ function send_signal(int $t, int $sig): void
         sigbit_clear($pend, SIGTTIN);
         sigbit_clear($pend, SIGTTOU);
         if ($s == TASK_STOPPED) {
-            wr64($t + T_STATE, TASK_RUNNING);
+            task_wakeup($t);
             wr64($t + T_STOPREP, 0);
             wr64($t + T_CONTREP, 1);
             $parent = task_by_pid(rd64($t + T_PPID));
@@ -183,7 +223,7 @@ function send_signal(int $t, int $sig): void
         sigbit_clear($pend, SIGCONT);
     }
     if ($sig == SIGKILL && $s == TASK_STOPPED) {
-        wr64($t + T_STATE, TASK_RUNNING);
+        task_wakeup($t);
     }
     $blocked = sigbit($t + T_MASK, $sig);
     if (!$blocked && sig_ignored($t, $sig)) {
@@ -191,7 +231,12 @@ function send_signal(int $t, int $sig): void
     }
     sigbit_set($pend, $sig);
     if ((!$blocked || sigbit($t + T_WAITSET, $sig)) && rd64($t + T_STATE) == TASK_SLEEPING) {
-        wr64($t + T_STATE, TASK_RUNNING);   // interrupt the sleep
+        task_wakeup($t);   // interrupt the sleep
+    } else if ($blocked && rd64($t + T_STATE) == TASK_SLEEPING && rd64($t + T_CHAN) == CHAN_POLL) {
+        task_wakeup($t);   // a signalfd may now be readable
+    }
+    if (!$blocked) {
+        task_kick($t);     // running elsewhere: deliver it now, not next tick
     }
 }
 
@@ -255,13 +300,17 @@ function sys_kill(int $pid, int $sig): int
 
 function sys_tgkill(int $tgid, int $tid, int $sig): int
 {
-    if ($tgid > 0 && $tgid != $tid) {
-        return -ESRCH;
-    }
-    if ($tid <= 0) {
+    if ($tid <= 0 || $sig < 0 || $sig > 64 || ($tgid != -1 && $tgid <= 0)) {
         return -EINVAL;
     }
-    return sys_kill($tid, $sig);
+    $t = task_by_pid($tid);
+    if ($t == 0 || rd64($t + T_STATE) == TASK_ZOMBIE || ($tgid != -1 && rd64($t + T_TGID) != $tgid)) {
+        return -ESRCH;
+    }
+    if ($sig != 0) {
+        send_signal_thread($t, $sig);
+    }
+    return 0;
 }
 
 // A CPU exception in user mode: the signal can't be blocked or ignored.
@@ -395,7 +444,7 @@ function do_signal(int $f, int $nr, int $r): void
             if ($d == 1 || $d == 3) {
                 continue;
             }
-            if (rd64($t + T_PID) == 1 && !$fault) {
+            if (rd64($t + T_TGID) == 1 && !$fault && rd64($t + T_GEXIT) == 0) {
                 continue;
             }
             if ($d == 2) {
@@ -405,7 +454,10 @@ function do_signal(int $f, int $nr, int $r): void
             if ($fault) {
                 fault_report($f, $sig);
             }
-            proc_exit($sig);
+            if (rd64($t + T_GEXIT) != 0) {
+                proc_exit($sig);      // the group is already going
+            }
+            group_exit($sig);
             return;
         }
         // A handler runs. Interrupted syscalls either restart after it or
@@ -420,7 +472,7 @@ function do_signal(int $f, int $nr, int $r): void
         }
         if (!setup_frame($f, $sig, $act, $fault)) {
             // Can't write the frame (bad stack): Linux kills with SIGSEGV.
-            proc_exit(SIGSEGV);
+            group_exit(SIGSEGV);
         }
         return;
     }
@@ -517,7 +569,7 @@ function sys_rt_sigreturn(int $f): int
     $t = Sched::$cur;
     $sp = rd64($f + F_RSP) - 8;
     if (!user_ok($sp, SIGFRAME_SIZE)) {
-        proc_exit(SIGSEGV);
+        group_exit(SIGSEGV);
     }
     $uc = $sp + 8;
     sig_restore_regs($f, $uc + 40);

@@ -137,6 +137,7 @@ function start_init(): void
 
     pmm_init();
     vmm_init();
+    kwin_init();
     klog("Memory: ");
     kput_dec(Pmm::$total * 4);
     kputs("K available\n");
@@ -150,9 +151,13 @@ function start_init(): void
     ramfs_init();
     mount_init();
     pipe_init();
+    kobj_init();
     task_init();
+    smp_init();
+    vdso_init();
     signal_init();
     kbd_init();
+    mouse_init();
     timer_init();
     serial_irq_enable();
     pic_unmask();

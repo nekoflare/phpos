@@ -49,7 +49,11 @@ int64_t read_cr2(void) { uint64_t v; __asm__ volatile ("mov %%cr2, %0" : "=r"(v)
 int64_t read_cr3(void) { uint64_t v; __asm__ volatile ("mov %%cr3, %0" : "=r"(v)); return (int64_t)v; }
 int64_t read_cr4(void) { uint64_t v; __asm__ volatile ("mov %%cr4, %0" : "=r"(v)); return (int64_t)v; }
 void write_cr0(int64_t v) { __asm__ volatile ("mov %0, %%cr0" : : "r"(v) : "memory"); }
-void write_cr3(int64_t v) { __asm__ volatile ("mov %0, %%cr3" : : "r"(v) : "memory"); }
+void smp_cr3_loaded(uint64_t v);
+void write_cr3(int64_t v) {
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(v) : "memory");
+    smp_cr3_loaded((uint64_t)v);
+}
 void write_cr4(int64_t v) { __asm__ volatile ("mov %0, %%cr4" : : "r"(v) : "memory"); }
 
 int64_t rdmsr(int64_t msr) {
@@ -96,23 +100,27 @@ void fpu_reset(void) {
 // ---- descriptor tables and stacks --------------------------------------
 // Storage only; PHP writes every descriptor byte.
 
-static uint64_t gdt[8] __attribute__((aligned(16)));
-static uint8_t tss[104] __attribute__((aligned(16)));
+// One GDT, TSS and double-fault stack per CPU (smp.h: cpu_id()); the IDT
+// is shared.
+#include "smp.h"
+
+static uint64_t gdt[MAX_CPUS][8] __attribute__((aligned(16)));
+static uint8_t tss[MAX_CPUS][128] __attribute__((aligned(16)));
 static uint8_t idt[256 * 16] __attribute__((aligned(16)));
 static uint8_t trap_stack[64 * 1024] __attribute__((aligned(16)));
-static uint8_t fault_stack[16 * 1024] __attribute__((aligned(16)));
+static uint8_t fault_stack[MAX_CPUS][16 * 1024] __attribute__((aligned(16)));
 
-int64_t gdt_addr(void) { return (int64_t)gdt; }
-int64_t tss_addr(void) { return (int64_t)tss; }
+int64_t gdt_addr(void) { return (int64_t)gdt[cpu_id()]; }
+int64_t tss_addr(void) { return (int64_t)tss[cpu_id()]; }
 int64_t idt_addr(void) { return (int64_t)idt; }
 int64_t trap_stack_top(void) { return (int64_t)(trap_stack + sizeof trap_stack); }
-int64_t fault_stack_top(void) { return (int64_t)(fault_stack + sizeof fault_stack); }
+int64_t fault_stack_top(void) { return (int64_t)(fault_stack[cpu_id()] + sizeof fault_stack[0]); }
 
 struct __attribute__((packed)) dtr { uint16_t limit; uint64_t base; };
 
 // lgdt, reload every segment register, then ltr.
 void load_gdt(int64_t code_sel, int64_t data_sel, int64_t tss_sel) {
-    struct dtr d = { sizeof gdt - 1, (uint64_t)gdt };
+    struct dtr d = { sizeof gdt[0] - 1, (uint64_t)gdt[cpu_id()] };
     __asm__ volatile (
         "lgdt %0\n\t"
         "pushq %1\n\t"
@@ -138,29 +146,17 @@ void load_idt(void) {
 // ---- trap glue (see entry.S) -------------------------------------------
 
 extern char isr_stubs[];
-extern char syscall_entry[];
+extern char syscall_stubs[];
 
 int64_t isr_stub_addr(int64_t vector) { return (int64_t)isr_stubs + vector * 16; }
-int64_t syscall_entry_addr(void) { return (int64_t)syscall_entry; }
+// This CPU's `syscall` entry stub (entry.S: 64 bytes apart).
+int64_t syscall_entry_addr(void) { return (int64_t)syscall_stubs + cpu_id() * 64; }
 
-// Consumed by syscall_entry: the stack to switch to on `syscall`.
-uint64_t syscall_kernel_rsp;
-uint64_t syscall_user_rsp;
+// Consumed by the syscall stubs: [cpu][0] = kernel rsp to switch to,
+// [cpu][1] = scratch for the user rsp.
+uint64_t syscall_slots[MAX_CPUS][2];
 
-void set_syscall_stack(int64_t top) { syscall_kernel_rsp = (uint64_t)top; }
-
-// The frame currently being handled; PHP reads registers through it.
-static int64_t current_frame;
-int64_t trap_frame(void) { return current_frame; }
-
-extern void trap_php(void);
-
-void trap_entry_c(int64_t frame) {
-    int64_t prev = current_frame;
-    current_frame = frame;
-    trap_php();
-    current_frame = prev;
-}
+void set_syscall_stack(int64_t top) { syscall_slots[cpu_id()][0] = (uint64_t)top; }
 
 // ---- tasks ---------------------------------------------------------------
 

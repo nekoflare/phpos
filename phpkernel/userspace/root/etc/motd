@@ -1,8 +1,9 @@
 
 Welcome to phpkernel: a kernel written in PHP, speaking the Linux ABI.
-This is an unmodified static busybox. Things to try:
+Busybox, OpenRC and glibc programs run unmodified. Things to try:
   job control: sleep 100 &  jobs  fg  Ctrl-Z  bg  kill %1  Ctrl-C
   pipes:       seq 20 | grep 1 | wc -l       procs: ps  top  free  df
   files:       / is a writable ramfs:  echo hi > /tmp/x; vi /tmp/x
-  self-test:   abitest                       log:   dmesg
-
+  self-test:   abitest  kotest               log:   dmesg
+  wayland:     start-labwc   (Super+Enter: terminal, right-click: menu,
+                              Alt+Esc: back to this console)

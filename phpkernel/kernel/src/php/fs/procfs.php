@@ -40,11 +40,17 @@ final class Gen
     public static int $n = 0;
     public static int $cap = 0;
     public static int $cpuid = 0;     // vendor (12 bytes) at 0, brand at 16
+    public static int $scratch = 0;   // GEN_MAX bytes: files are generated here
 }
+
+// Largest generated file. Snapshots are copied out of the scratch buffer
+// into a window sized to fit.
+const GEN_MAX = 65536;
 
 function procfs_init(): void
 {
     Gen::$cpuid = kpage_alloc(1);
+    Gen::$scratch = kpage_alloc(intdiv(GEN_MAX, PAGE));
     cpu_ident(Gen::$cpuid, Gen::$cpuid + 16);
     procfs_file("proc/meminfo", PROC_MEMINFO);
     procfs_file("proc/uptime", PROC_UPTIME);
@@ -203,14 +209,23 @@ function proc_state_char(int $t): int
 
 function proc_has_tty(int $t): bool
 {
-    return tty_is_ctty($t);
+    return tty_ctty($t) != 0;
 }
 
 // Pages of user memory: heap, stack, everything mmap'd. Counted from the
 // page tables, so it is the resident size (all memory is resident here).
+function task_pml4(int $t): int
+{
+    $mm = rd64($t + T_MM);
+    if ($mm == 0) {
+        return 0;
+    }
+    return rd64($mm + MM_PML4);
+}
+
 function proc_user_pages(int $t): int
 {
-    $pml4 = rd64($t + T_PML4);
+    $pml4 = task_pml4($t);
     if ($pml4 == 0 || rd64($t + T_STATE) == TASK_ZOMBIE) {
         return 0;
     }
@@ -220,6 +235,9 @@ function proc_user_pages(int $t): int
 // Copy [va, va+n) of another address space into Gen.
 function g_user(int $pml4, int $va, int $n): void
 {
+    if ($pml4 == 0) {
+        return;
+    }
     while ($n > 0) {
         $pa = vmm_translate($pml4, $va);
         if ($pa < 0) {
@@ -296,29 +314,34 @@ function gen_loadavg(): void
 
 function gen_stat(): void
 {
-    $u = 0;
-    $sy = 0;
-    $i = 0;
-    while ($i < NR_TASKS) {
-        $t = task_rec($i);
-        if (rd64($t + T_STATE) != TASK_FREE) {
-            $u += rd64($t + T_UTICKS) + rd64($t + T_CUTICKS);
-            $sy += rd64($t + T_STICKS) + rd64($t + T_CSTICKS);
+    // Line 0 sums every CPU; then one line per CPU.
+    $line = -1;
+    while ($line < Smp::$n) {
+        $u = 0;
+        $sy = 0;
+        $id = 0;
+        $c = 0;
+        while ($c < Smp::$n) {
+            if ($line < 0 || $line == $c) {
+                $s = Smp::$stat + $c * 32;
+                $u += rd64($s + CS_USER);
+                $sy += rd64($s + CS_SYS);
+                $id += rd64($s + CS_IDLE);
+            }
+            $c++;
         }
-        $i++;
-    }
-    $line = 0;
-    while ($line < 2) {
-        if ($line == 0) {
+        if ($line < 0) {
             g_lit("cpu  ");
         } else {
-            g_lit("cpu0 ");
+            g_lit("cpu");
+            g_dec($line);
+            g_c(32);
         }
         g_dec($u);
         g_lit(" 0 ");
         g_dec($sy);
         g_c(32);
-        g_dec(Sched::$idle_ticks);
+        g_dec($id);
         g_lit(" 0 0 0 0 0 0\n");
         $line++;
     }
@@ -347,8 +370,10 @@ function gen_pid_stat(int $t): void
     g_c(32);
     g_dec(rd64($t + T_SID));
     if (proc_has_tty($t)) {
-        g_lit(" 1025 ");                 // tty_nr: 5:1 /dev/console
-        g_dec(Tty::$pgrp);
+        g_c(32);
+        g_dec(tty_devnum(tty_ctty($t)));  // tty_nr
+        g_c(32);
+        g_dec(rd64(tty_ctty($t) + TY_PGRP));
     } else {
         g_lit(" 0 -1");
     }
@@ -408,7 +433,7 @@ function gen_pid_cmdline(int $t): void
     if (rd64($t + T_STATE) == TASK_ZOMBIE || $a == 0 || $e <= $a) {
         return;
     }
-    g_user(rd64($t + T_PML4), $a, $e - $a);
+    g_user(task_pml4($t), $a, $e - $a);
 }
 
 function gen_pid_environ(int $t): void
@@ -418,18 +443,32 @@ function gen_pid_environ(int $t): void
     if (rd64($t + T_STATE) == TASK_ZOMBIE || $a == 0 || $e <= $a) {
         return;
     }
-    g_user(rd64($t + T_PML4), $a, $e - $a);
+    g_user(task_pml4($t), $a, $e - $a);
 }
 
 function gen_cpuinfo(): void
 {
-    g_lit("processor\t: 0\nvendor_id\t: ");
-    g_mem(Gen::$cpuid, 12);
-    g_lit("\nmodel name\t: ");
-    g_mem(Gen::$cpuid + 16, kstrlen(Gen::$cpuid + 16));
-    g_lit("\ncpu MHz\t\t: ");
-    g_dec(intdiv(Clock::$khz, 1000));
-    g_lit("\ncpu cores\t: 1\nflags\t\t: fpu sse sse2\n\n");
+    $c = 0;
+    while ($c < Smp::$n) {
+        g_lit("processor\t: ");
+        g_dec($c);
+        g_lit("\nvendor_id\t: ");
+        g_mem(Gen::$cpuid, 12);
+        g_lit("\nmodel name\t: ");
+        g_mem(Gen::$cpuid + 16, kstrlen(Gen::$cpuid + 16));
+        g_lit("\ncpu MHz\t\t: ");
+        g_dec(intdiv(Clock::$khz, 1000));
+        g_lit("\nphysical id\t: 0\nsiblings\t: ");
+        g_dec(Smp::$n);
+        g_lit("\ncore id\t\t: ");
+        g_dec($c);
+        g_lit("\ncpu cores\t: ");
+        g_dec(Smp::$n);
+        g_lit("\napicid\t\t: ");
+        g_dec(Smp::$n > 1 ? smp_apic_id($c) : 0);
+        g_lit("\nflags\t\t: fpu sse sse2\n\n");
+        $c++;
+    }
 }
 
 // Fill the open file's snapshot. Returns -errno or 0.
@@ -439,17 +478,13 @@ function procfs_open(int $of, int $ino): int
     if ($kind == 0) {
         return 0;
     }
-    $buf = kpage_alloc(1);
-    if ($buf == 0) {
-        return -ENOMEM;
-    }
     $t = Path::$ptask;
     if ($t == Sched::$cur) {
         task_save($t);
     }
-    Gen::$p = $buf;
+    Gen::$p = Gen::$scratch;
     Gen::$n = 0;
-    Gen::$cap = PAGE;
+    Gen::$cap = GEN_MAX;
     if ($kind == PROC_MEMINFO) {
         gen_meminfo();
     } else if ($kind == PROC_UPTIME) {
@@ -469,7 +504,7 @@ function procfs_open(int $of, int $ino): int
     } else if ($kind == PROC_CPUINFO) {
         gen_cpuinfo();
     } else if ($kind == PROC_FILESYSTEMS) {
-        g_lit("nodev\trootfs\nnodev\tramfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\n");
+        g_lit("nodev\trootfs\nnodev\tramfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tdevpts\n");
     } else if ($kind == PROC_PID_STAT) {
         gen_pid_stat($t);
     } else if ($kind == PROC_PID_STATUS) {
@@ -488,16 +523,33 @@ function procfs_open(int $of, int $ino): int
         g_dec($pg);
         g_lit(" 0 0 0 0 0\n");
     }
+    $buf = kwin_alloc();
+    if ($buf == 0) {
+        return -ENOMEM;
+    }
+    if (!kwin_grow($buf, 0, gen_cap(Gen::$n))) {
+        kwin_free($buf, gen_cap(Gen::$n));
+        return -ENOMEM;
+    }
+    kmemcpy($buf, Gen::$scratch, Gen::$n);
     wr64($of + OF_GEN, $buf);
     wr64($of + OF_GENLEN, Gen::$n);
     return 0;
+}
+
+function gen_cap(int $n): int
+{
+    if ($n < PAGE) {
+        return PAGE;
+    }
+    return page_up($n);
 }
 
 function procfs_release(int $of): void
 {
     $b = rd64($of + OF_GEN);
     if ($b != 0) {
-        pmm_free($b - Pmm::$hhdm);
+        kwin_free($b, gen_cap(rd64($of + OF_GENLEN)));
     }
 }
 

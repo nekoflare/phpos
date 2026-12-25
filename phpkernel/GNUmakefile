@@ -2,11 +2,12 @@
 .SUFFIXES:
 
 QEMU := qemu-system-x86_64
+SMP ?= 4
 OVMF_CODE := /usr/share/edk2/x64/OVMF_CODE.4m.fd
 OVMF_VARS := /usr/share/edk2/x64/OVMF_VARS.4m.fd
 # Userspace is built for the host's glibc, which may require x86-64-v3
 # (AVX2): use KVM when available, else TCG's "max" CPU model.
-QEMU_FLAGS := -M q35 -m 1G -accel kvm -accel tcg -cpu max -serial stdio -no-reboot
+QEMU_FLAGS := -M q35 -m 4G -smp $(SMP) -accel kvm -accel tcg -cpu max -serial stdio -no-reboot
 # The window shows the framebuffer console (type into it via PS/2); the
 # terminal stays attached to COM1. Both feed the same TTY.
 QEMU_DISPLAY :=
@@ -92,7 +93,7 @@ build/openrc-dest/.stamp: build/openrc-$(OPENRC_VER).tar.gz build/sysroot/usr/li
 # /init is busybox init, which runs OpenRC from /etc/inittab.
 override USER_SRC := $(wildcard userspace/*.c)
 
-build/initramfs.cpio: $(USER_SRC) build/busybox build/openrc-dest/.stamp $(shell find userspace/root ! -type l 2>/dev/null) GNUmakefile
+build/initramfs.cpio: $(USER_SRC) build/busybox build/openrc-dest/.stamp $(shell find userspace/root ! -type l 2>/dev/null) GNUmakefile userspace/mksys.sh $(shell find build/wl-root 2>/dev/null)
 	rm -rf build/initramfs
 	mkdir -p build/initramfs/usr/bin
 	cp -a build/openrc-dest/. build/initramfs/
@@ -106,6 +107,22 @@ build/initramfs.cpio: $(USER_SRC) build/busybox build/openrc-dest/.stamp $(shell
 	done
 	$(USER_CC) $(USER_CFLAGS) userspace/abitest.c -o build/initramfs/usr/bin/abitest
 	$(USER_CC) $(USER_CFLAGS) userspace/hello.c -o build/initramfs/usr/bin/hello
+	# Dynamically linked programs: the host's glibc and ld.so.
+	mkdir -p build/initramfs/usr/lib
+	ln -s usr/lib build/initramfs/lib
+	ln -s usr/lib build/initramfs/lib64
+	if [ -d build/wl-root ]; then cp -a build/wl-root/. build/initramfs/; fi
+	for l in ld-linux-x86-64.so.2 libc.so.6 libm.so.6; do \
+		[ -e build/initramfs/usr/lib/$$l ] || cp -L /usr/lib/$$l build/initramfs/usr/lib/$$l; \
+	done
+	$(USER_CC) -O2 -Wall userspace/hello.c -o build/initramfs/usr/bin/hello-dyn
+	$(USER_CC) -O2 -Wall -pthread userspace/abitest.c -o build/initramfs/usr/bin/abitest-dyn
+	$(USER_CC) -O2 -Wall -pthread userspace/kotest.c -o build/initramfs/usr/bin/kotest
+	$(USER_CC) -O2 -Wall userspace/ptytest.c -o build/initramfs/usr/bin/ptytest
+	$(USER_CC) -O2 userspace/udevtest.c -o build/initramfs/usr/bin/udevtest
+	$(USER_CC) -O2 -static userspace/ktrace.c -o build/initramfs/usr/bin/ktrace
+	$(USER_CC) -O2 userspace/evdump.c -o build/initramfs/usr/bin/evdump
+	sh userspace/mksys.sh build/initramfs
 	ln -s usr/bin build/initramfs/bin
 	ln -s usr/bin build/initramfs/sbin
 	ln -s bin build/initramfs/usr/sbin

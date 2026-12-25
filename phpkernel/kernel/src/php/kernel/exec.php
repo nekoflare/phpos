@@ -1,9 +1,7 @@
 <?php
-// The process and execve: load a static ELF into a fresh address space and
-// build the System V initial stack (argc/argv/envp/auxv) the Linux ABI
-// specifies.
-//
-// One process for now (pid 1); fork/clone come later.
+// execve: map an ELF (and its PT_INTERP dynamic linker, if any) into a
+// fresh address space and build the System V initial stack
+// (argc/argv/envp/auxv) the Linux ABI specifies.
 
 const STACK_TOP = 0x7FFFFFFFF000;
 const STACK_MAX = 0x800000;           // 8 MiB, RLIMIT_STACK default
@@ -36,10 +34,7 @@ final class Proc
 {
     public static int $pid = 1;
     public static int $pml4 = 0;
-    public static int $brk_start = 0;
-    public static int $brk = 0;
-    public static int $mmap_next = MMAP_TOP;
-    public static int $stack_low = STACK_TOP;
+    public static int $mm = 0;         // address space record (mm/vma.php)
     public static int $exe = 0;        // kernel buffer: absolute exe path
     public static int $exelen = 0;
     public static int $cwd = 0;        // kernel buffer: cwd, no leading '/'
@@ -70,20 +65,6 @@ function proc_init(): void
     Exec::$exe = kpage_alloc(1);
 }
 
-// Grow the stack on demand for faults inside the 8 MiB stack window.
-function fault_in(int $pml4, int $va): bool
-{
-    if ($va >= STACK_TOP || $va < STACK_TOP - STACK_MAX || $va >= Proc::$stack_low) {
-        return false;
-    }
-    $low = page_down($va);
-    if (!vmm_alloc_range($pml4, $low, Proc::$stack_low)) {
-        return false;
-    }
-    Proc::$stack_low = $low;
-    return true;
-}
-
 // Push $n bytes from kernel/user memory onto the new user stack.
 function stack_push_mem(int $src, int $n): int
 {
@@ -112,11 +93,16 @@ final class Elf
     public static int $phnum = 0;
     public static int $phent = 0;
     public static int $bias = 0;
+    public static int $end = 0;       // page-aligned end of the highest segment
+    public static int $interp = -1;   // PT_INTERP inode, or -1
 }
 
-// Map the PT_LOAD segments of the ELF at kernel address $img into the
-// current (already active) address space.
-function elf_load(int $img, int $size): int
+const PT_LOAD = 1;
+const PT_INTERP = 3;
+const PT_PHDR = 6;
+
+// Check the ELF header of the file at inode $ino. 0 or -ENOEXEC.
+function elf_check(int $img, int $size): int
 {
     if ($size < 64 || rd32($img) != 0x464C457F) {
         return -ENOEXEC;
@@ -131,44 +117,140 @@ function elf_load(int $img, int $size): int
     $phoff = rd64($img + 32);
     $phent = rd16($img + 54);
     $phnum = rd16($img + 56);
-    if ($phent < 56 || $phoff + $phent * $phnum > $size) {
+    if ($phent < 56 || $phnum == 0 || $phoff + $phent * $phnum > $size) {
+        return -ENOEXEC;
+    }
+    return 0;
+}
+
+// Map the PT_LOAD segments of the ELF at inode $ino into the current
+// address space. ET_EXEC loads where it says; ET_DYN at $base (or, when
+// $base is 0, wherever there is room). Results in Elf::.
+function elf_map(int $ino, int $base, bool $main): int
+{
+    $r = ramw_own($ino);
+    if ($r < 0) {
+        return $r;
+    }
+    $img = ino_data($ino);
+    $size = ino_size($ino);
+    $r = elf_check($img, $size);
+    if ($r < 0) {
+        return $r;
+    }
+    $type = rd16($img + 16);
+    $phoff = rd64($img + 32);
+    $phent = rd16($img + 54);
+    $phnum = rd16($img + 56);
+
+    // Extent of the loadable segments.
+    $lo = -1;
+    $hi = 0;
+    $i = 0;
+    while ($i < $phnum) {
+        $ph = $img + $phoff + $i * $phent;
+        if (rd32($ph) == PT_LOAD) {
+            $va = rd64($ph + 16);
+            $memsz = rd64($ph + 40);
+            $off = rd64($ph + 8);
+            if ((($va - $off) & 0xFFF) != 0 || $memsz < rd64($ph + 32) || $off + rd64($ph + 32) > $size) {
+                return -ENOEXEC;
+            }
+            if ($lo < 0 || page_down($va) < $lo) {
+                $lo = page_down($va);
+            }
+            if (page_up($va + $memsz) > $hi) {
+                $hi = page_up($va + $memsz);
+            }
+        }
+        $i++;
+    }
+    if ($lo < 0 || $hi <= $lo || $hi - $lo > MMAP_TOP) {
         return -ENOEXEC;
     }
     $bias = 0;
     if ($type == 3) {
-        $bias = PIE_BASE;
+        if ($base == 0) {
+            $base = mm_find_gap($hi - $lo);
+            if ($base < 0) {
+                return -ENOMEM;
+            }
+        }
+        $bias = $base - $lo;
+    } else if ($lo < MMAP_MIN || $hi > MMAP_TOP) {
+        return -ENOEXEC;
+    }
+    if (!vma_range_free($lo + $bias, $hi + $bias)) {
+        return -ENOMEM;
     }
 
-    $i = 0;
-    $brk = 0;
     $phdr = 0;
+    $interp = -1;
+    $i = 0;
     while ($i < $phnum) {
         $ph = $img + $phoff + $i * $phent;
         $ptype = rd32($ph);
-        if ($ptype == 3) {
-            klog("exec: dynamically linked executables are not supported yet\n");
-            return -ENOEXEC;
+        if ($ptype == PT_INTERP && $main) {
+            $ioff = rd64($ph + 8);
+            $ilen = rd64($ph + 32);
+            if ($ilen < 2 || $ilen >= PATH_MAX || $ioff + $ilen > $size) {
+                return -ENOEXEC;
+            }
+            kmemcpy(Path::$src, $img + $ioff, $ilen);
+            $n = kstrlen(Path::$src);
+            $interp = path_walk($n, true);
+            if ($interp < 0) {
+                return $interp;
+            }
+            if (!ino_is($interp, S_IFREG)) {
+                return -EACCES;
+            }
         }
-        if ($ptype == 6) {
-            $phdr = rd64($ph + 16) + $bias; // PT_PHDR
+        if ($ptype == PT_PHDR) {
+            $phdr = rd64($ph + 16) + $bias;
         }
-        if ($ptype == 1) {
+        if ($ptype == PT_LOAD) {
             $off = rd64($ph + 8);
             $va = rd64($ph + 16) + $bias;
             $filesz = rd64($ph + 32);
             $memsz = rd64($ph + 40);
-            if ($memsz < $filesz || $off + $filesz > $size || $va < 0 || $va + $memsz > MMAP_TOP) {
-                return -ENOEXEC;
+            $pf = rd32($ph + 4);
+            $prot = 0;
+            if (($pf & 4) != 0) {
+                $prot |= PROT_READ;
             }
-            if (!vmm_alloc_range(Proc::$pml4, page_down($va), page_up($va + $memsz))) {
-                return -ENOMEM;
+            if (($pf & 2) != 0) {
+                $prot |= PROT_WRITE;
             }
-            kmemcpy($va, $img + $off, $filesz);
+            if (($pf & 1) != 0) {
+                $prot |= PROT_EXEC;
+            }
+            $start = page_down($va);
+            $fend = page_up($va + $filesz);
+            if ($filesz > 0) {
+                if (mm_map($start, $fend - $start, $prot, 0, $ino, page_down($off), 0) < 0) {
+                    return -ENOMEM;
+                }
+                // The rest of the last file page belongs to .bss: zero it.
+                $tail = ($va + $filesz) & 0xFFF;
+                if ($memsz > $filesz && $tail != 0) {
+                    $k = mm_private_page($va + $filesz);
+                    if ($k == 0) {
+                        return -ENOMEM;
+                    }
+                    kmemset($k + $tail, 0, PAGE - $tail);
+                }
+            } else {
+                $fend = $start;
+            }
+            $mend = page_up($va + $memsz);
+            if ($mend > $fend) {
+                if (mm_map($fend, $mend - $fend, $prot, 0, -1, 0, 0) < 0) {
+                    return -ENOMEM;
+                }
+            }
             if ($phdr == 0 && $off <= $phoff && $phoff < $off + $filesz) {
                 $phdr = $va + ($phoff - $off);
-            }
-            if (page_up($va + $memsz) > $brk) {
-                $brk = page_up($va + $memsz);
             }
         }
         $i++;
@@ -178,8 +260,10 @@ function elf_load(int $img, int $size): int
     Elf::$phnum = $phnum;
     Elf::$phent = $phent;
     Elf::$bias = $bias;
-    Proc::$brk_start = $brk;
-    Proc::$brk = $brk;
+    Elf::$end = $hi + $bias;
+    if ($main) {
+        Elf::$interp = $interp;
+    }
     return 0;
 }
 
@@ -365,46 +449,66 @@ function exec_kernel(int $ino, int $path, int $plen, int $frame): int
 // argument block in Exec. On success $frame enters the new program.
 function exec_image(int $ino, int $frame): int
 {
-    $space = vmm_new();
-    if ($space == 0) {
+    $r = elf_check(ino_data($ino), ino_size($ino));
+    if ($r < 0) {
+        return $r;
+    }
+    $mm = mm_new();
+    if ($mm == 0) {
         return -ENOMEM;
     }
-    $old = Proc::$pml4;
-    Proc::$pml4 = $space;
-    write_cr3($space);
-    $old_stack_low = Proc::$stack_low;
-    $old_mmap = Proc::$mmap_next;
-    $old_brk0 = Proc::$brk_start;
-    $old_brk = Proc::$brk;
-    Proc::$stack_low = STACK_TOP;
-    Proc::$mmap_next = MMAP_TOP;
+    $old = Proc::$mm;
+    Proc::$mm = $mm;
+    Proc::$pml4 = rd64($mm + MM_PML4);
+    write_cr3(Proc::$pml4);
 
-    $r = elf_load(ino_data($ino), ino_size($ino));
-    $words = 1 + (Exec::$argc + 1) + (Exec::$envc + 1) + 2 * 19;
-    $need = page_up(Exec::$alen + Exec::$fnlen + $words * 8 + 256 + 16384);
-    if ($need < STACK_INIT) {
-        $need = STACK_INIT;
+    $base = 0;
+    if (rd16(ino_data($ino) + 16) == 3) {
+        $base = PIE_BASE;
     }
-    if ($r == 0 && !vmm_alloc_range($space, STACK_TOP - $need, STACK_TOP)) {
+    $r = elf_map($ino, $base, true);
+    $entry = Elf::$entry;
+    $phdr = Elf::$phdr;
+    $phnum = Elf::$phnum;
+    $phent = Elf::$phent;
+    $end = Elf::$end;
+    $ibase = 0;
+    if ($r == 0 && Elf::$interp >= 0) {
+        $r = elf_map(Elf::$interp, 0, false);
+        $ibase = Elf::$bias;
+    }
+    $words = 1 + (Exec::$argc + 1) + (Exec::$envc + 1) + 2 * 24;
+    $need = page_up(Exec::$alen + Exec::$fnlen + $words * 8 + 256 + 16384);
+    if ($need > STACK_MAX - PAGE) {
+        $r = -E2BIG;
+    }
+    if ($r == 0 && mm_map(STACK_TOP - STACK_MAX, STACK_MAX, PROT_READ | PROT_WRITE, VM_STACK, -1, 0, 0) < 0) {
         $r = -ENOMEM;
     }
+    if ($r == 0 && !user_ok(STACK_TOP - $need, $need)) {
+        $r = -ENOMEM;
+    }
+    $vdso = 0;
+    if ($r == 0) {
+        $vdso = vdso_map();
+    }
     if ($r < 0) {
-        Proc::$pml4 = $old;
-        Proc::$stack_low = $old_stack_low;
-        Proc::$mmap_next = $old_mmap;
-        Proc::$brk_start = $old_brk0;
-        Proc::$brk = $old_brk;
+        Proc::$mm = $old;
         if ($old != 0) {
-            write_cr3($old);
+            Proc::$pml4 = rd64($old + MM_PML4);
+            write_cr3(Proc::$pml4);
         }
-        vmm_destroy($space);
+        mm_put($mm);
         return $r;
     }
     // Point of no return.
+    exec_kill_threads();
     if ($old != 0) {
-        vmm_destroy($old);
+        mm_put($old);
     }
-    Proc::$stack_low = STACK_TOP - $need;
+    wr64(Sched::$cur + T_MM, $mm);
+    wr64($mm + MM_BRK0, $end);
+    wr64($mm + MM_BRK, $end);
     kmemcpy(Proc::$exe, Exec::$exe, Exec::$exelen);
     wr8(Proc::$exe + Exec::$exelen, 0);
     Proc::$exelen = Exec::$exelen;
@@ -442,13 +546,16 @@ function exec_image(int $ino, int $frame): int
     }
     wr64($p, 0);
     $p += 8;
-    $p = auxv($p, AT_PHDR, Elf::$phdr);
-    $p = auxv($p, AT_PHENT, Elf::$phent);
-    $p = auxv($p, AT_PHNUM, Elf::$phnum);
+    if ($vdso != 0) {
+        $p = auxv($p, AT_SYSINFO_EHDR, $vdso);
+    }
+    $p = auxv($p, AT_PHDR, $phdr);
+    $p = auxv($p, AT_PHENT, $phent);
+    $p = auxv($p, AT_PHNUM, $phnum);
     $p = auxv($p, AT_PAGESZ, PAGE);
-    $p = auxv($p, AT_BASE, 0);
+    $p = auxv($p, AT_BASE, $ibase);
     $p = auxv($p, AT_FLAGS, 0);
-    $p = auxv($p, AT_ENTRY, Elf::$entry);
+    $p = auxv($p, AT_ENTRY, $entry);
     $p = auxv($p, AT_UID, 0);
     $p = auxv($p, AT_EUID, 0);
     $p = auxv($p, AT_GID, 0);
@@ -460,12 +567,17 @@ function exec_image(int $ino, int $frame): int
     $p = auxv($p, AT_RANDOM, $rand);
     $p = auxv($p, AT_HWCAP2, 0);
     $p = auxv($p, AT_EXECFN, $execfn);
+    $p = auxv($p, AT_MINSIGSTKSZ, 2048 + fpu_area_size());
     $p = auxv($p, AT_NULL, 0);
 
     // Fresh register state: everything zero, as Linux does at exec.
     kmemset($frame, 0, FRAME_SIZE);
     wr64($frame + F_VEC, 256);
-    wr64($frame + F_RIP, Elf::$entry);
+    $start = $entry;
+    if ($ibase != 0) {
+        $start = Elf::$entry;   // the dynamic linker's entry point
+    }
+    wr64($frame + F_RIP, $start);
     wr64($frame + F_CS, USER_CS);
     wr64($frame + F_RFLAGS, 0x202);
     wr64($frame + F_RSP, $sp);

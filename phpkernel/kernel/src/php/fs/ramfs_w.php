@@ -3,8 +3,12 @@
 // are used in place until written, then copied into kernel-owned pages.
 //
 // Per-inode extras live beside the inode table:
-//   Ramfs::$cap[i]  bytes of kernel-owned data buffer (0 = data, if any,
-//                   points into the boot module and is not ours)
+//   RamW::$cap[i]   bytes of kernel-owned data (0 = data, if any, points
+//                   into the boot module and is not ours). Kernel-owned
+//                   data lives in a kernel window (mm/kwin.php): it grows
+//                   in place and its pages can be mapped into processes.
+//   RamW::$maps[i]  user mappings (VMAs) of the inode: like open files,
+//                   they keep an unlinked inode alive
 // An inode's name length doubles as its liveness:
 //   >= 0  live      -1  unlinked but still open     -2  free slot
 
@@ -14,6 +18,8 @@ const INO_FREE = -2;
 final class RamW
 {
     public static int $cap = 0;       // 8 bytes per inode
+    public static int $maps = 0;      // 8 bytes per inode
+    public static int $tgt = 0;       // symlink target scratch
     public static int $pool = 0;      // name storage, bump allocated
     public static int $pool_left = 0;
     public static int $a = 0;         // scratch path buffers
@@ -23,13 +29,32 @@ final class RamW
 function ramw_init(): void
 {
     RamW::$cap = kpage_alloc(intdiv(MAX_INODES * 8, PAGE));
+    RamW::$maps = kpage_alloc(intdiv(MAX_INODES * 8, PAGE));
     RamW::$a = kpage_alloc(1);
+    RamW::$tgt = kpage_alloc(1);
 }
 
 function ino_cap(int $i): int { return rd64(RamW::$cap + $i * 8); }
 function ino_set_cap(int $i, int $c): void { wr64(RamW::$cap + $i * 8, $c); }
 function ino_set(int $i, int $field, int $v): void { wr64(ino_rec($i) + $field, $v); }
 function ino_live(int $i): bool { return ino_namelen($i) >= 0; }
+function ino_maps(int $i): int { return rd64(RamW::$maps + $i * 8); }
+
+function ino_map_get(int $i): void
+{
+    if ($i >= 0) {
+        wr64(RamW::$maps + $i * 8, ino_maps($i) + 1);
+    }
+}
+
+function ino_map_put(int $i): void
+{
+    if ($i < 0) {
+        return;
+    }
+    wr64(RamW::$maps + $i * 8, ino_maps($i) - 1);
+    ramw_last_close($i);
+}
 
 // Bytes for a name; names are never freed (renames just re-point).
 function ramw_name_alloc(int $src, int $n): int
@@ -82,6 +107,7 @@ function ramw_create(int $name, int $len, int $mode, int $rdev): int
     wr64($r + 48, time_real_sec());
     wr64($r + 56, $rdev);
     ino_set_cap($i, 0);
+    wr64(RamW::$maps + $i * 8, 0);
     return $i;
 }
 
@@ -89,12 +115,7 @@ function ramw_free_data(int $i): void
 {
     $cap = ino_cap($i);
     if ($cap > 0) {
-        $phys = ino_data($i) - Pmm::$hhdm;
-        $k = 0;
-        while ($k < intdiv($cap, PAGE)) {
-            pmm_free($phys + $k * PAGE);
-            $k++;
-        }
+        kwin_free(ino_data($i), $cap);
     }
     ino_set_cap($i, 0);
     ino_set($i, 24, 0);
@@ -125,42 +146,61 @@ function ino_open_count(int $i): int
 // Called as an open file description goes away.
 function ramw_last_close(int $i): void
 {
-    if ($i >= 0 && $i < Ramfs::$count && ino_namelen($i) == INO_DEAD && ino_open_count($i) == 0) {
+    if ($i >= 0 && $i < Ramfs::$count && ino_namelen($i) == INO_DEAD && ino_maps($i) <= 0 && ino_open_count($i) == 0) {
         ramw_release_slot($i);
     }
 }
 
-// Make room for $size bytes of kernel-owned data (keeping the contents).
+// Make $size bytes of kernel-owned data available (keeping the contents).
+// The first time, boot-module data is copied into a fresh window.
 function ramw_reserve(int $i, int $size): int
 {
     $cap = ino_cap($i);
-    if ($size <= $cap) {
+    if ($cap > 0 && $size <= $cap) {
         return 0;
     }
-    $want = $size + intdiv($size, 2);
-    if ($want < PAGE) {
-        $want = PAGE;
+    if ($size > KWIN_SIZE) {
+        return -27; // EFBIG
     }
-    $pages = intdiv($want + PAGE - 1, PAGE);
-    $buf = kpage_alloc($pages);
-    if ($buf == 0) {
+    $win = ino_data($i);
+    if ($cap == 0) {
+        $win = kwin_alloc();
+        if ($win == 0) {
+            return -ENOSPC;
+        }
+        $old = ino_size($i);
+        $need = $size;
+        if ($old > $need) {
+            $need = $old;
+        }
+        if ($need < PAGE) {
+            $need = PAGE;
+        }
+        if (!kwin_grow($win, 0, $need)) {
+            kwin_free($win, $need);
+            return -ENOSPC;
+        }
+        if ($old > 0) {
+            kmemcpy($win, ino_data($i), $old);
+        }
+        ino_set($i, 24, $win);
+        ino_set_cap($i, page_up($need));
+        return 0;
+    }
+    if (!kwin_grow($win, $cap, $size)) {
         return -ENOSPC;
     }
-    $old = ino_size($i);
-    if ($old > 0) {
-        kmemcpy($buf, ino_data($i), $old);
-    }
-    if ($cap > 0) {
-        $phys = ino_data($i) - Pmm::$hhdm;
-        $k = 0;
-        while ($k < intdiv($cap, PAGE)) {
-            pmm_free($phys + $k * PAGE);
-            $k++;
-        }
-    }
-    ino_set($i, 24, $buf);
-    ino_set_cap($i, $pages * PAGE);
+    ino_set_cap($i, page_up($size));
     return 0;
+}
+
+// The inode's data as window-backed pages (for mmap). -errno on failure.
+function ramw_own(int $i): int
+{
+    if (ino_cap($i) > 0) {
+        return 0;
+    }
+    return ramw_reserve($i, ino_size($i));
 }
 
 function ramw_truncate(int $i, int $len): int
@@ -186,6 +226,19 @@ function ramw_truncate(int $i, int $len): int
         if ($len == 0) {
             ino_set($i, 24, 0);
         }
+    } else if ($len < $old) {
+        // Drop whole pages past the end; zero the tail of the last one so
+        // a later extension (or a mapping) reads zeros there.
+        $cap = ino_cap($i);
+        $keep = page_up($len);
+        if ($keep < PAGE) {
+            $keep = PAGE;
+        }
+        if ($keep < $cap) {
+            kwin_shrink(ino_data($i), $keep, $cap);
+            ino_set_cap($i, $keep);
+        }
+        kmemset(ino_data($i) + $len, 0, page_up($len) - $len);
     }
     ino_set($i, 32, $len);
     ino_set($i, 48, time_real_sec());
@@ -300,7 +353,7 @@ function ramw_dir_empty(int $d): bool
 
 function ramw_remove(int $i): void
 {
-    if (ino_open_count($i) > 0) {
+    if (ino_open_count($i) > 0 || ino_maps($i) > 0) {
         ino_set($i, 8, INO_DEAD);
     } else {
         ramw_release_slot($i);
@@ -353,24 +406,22 @@ function sys_symlinkat(int $utarget, int $dirfd, int $upath): int
     if ($tlen == 0) {
         return -ENOENT;
     }
-    $tcopy = kpage_alloc(1);
-    if ($tcopy == 0) {
-        return -ENOMEM;
-    }
-    kmemcpy($tcopy, Path::$tmp, $tlen);
+    kmemcpy(RamW::$tgt, Path::$tmp, $tlen);  // resolve_user reuses Path::$tmp
     $r = ramw_resolve_new($dirfd, $upath);
     if ($r < 0) {
-        pmm_free($tcopy - Pmm::$hhdm);
         return $r;
     }
     $i = ramw_create(RamW::$a, RamW::$alen, S_IFLNK | 0x1FF, 0);
     if ($i < 0) {
-        pmm_free($tcopy - Pmm::$hhdm);
         return $i;
     }
-    ino_set($i, 24, $tcopy);
+    $r = ramw_reserve($i, $tlen);
+    if ($r < 0) {
+        ramw_release_slot($i);
+        return $r;
+    }
+    kmemcpy(ino_data($i), RamW::$tgt, $tlen);
     ino_set($i, 32, $tlen);
-    ino_set_cap($i, PAGE);
     return 0;
 }
 
@@ -558,6 +609,71 @@ function sys_ftruncate(int $fd, int $len): int
     return ramw_truncate(rd64($of + OF_INO), $len);
 }
 
+const FALLOC_FL_KEEP_SIZE = 1;
+const FALLOC_FL_PUNCH_HOLE = 2;
+const FALLOC_FL_ZERO_RANGE = 16;
+
+// fallocate: ramfs files are backed by RAM as soon as they have a size,
+// so allocating just extends the file. Punching or zeroing a hole zeroes
+// the bytes (reads see zeros, as on Linux) but doesn't give memory back.
+function sys_fallocate(int $fd, int $mode, int $off, int $len): int
+{
+    $of = fd_file($fd);
+    if ($of == 0) {
+        return -EBADF;
+    }
+    if ((rd64($of + OF_FLAGS) & O_ACCMODE) == 0) {
+        return -EBADF;
+    }
+    if ($off < 0 || $len <= 0) {
+        return -EINVAL;
+    }
+    $ino = rd64($of + OF_INO);
+    if (rd64($of + OF_PIPE) != 0 || rd64($of + OF_KIND) != 0) {
+        return -ESPIPE;
+    }
+    if (ino_is($ino, S_IFDIR)) {
+        return -EISDIR;
+    }
+    if (!ino_is($ino, S_IFREG) || proc_kind($ino) != 0) {
+        return -ENODEV;
+    }
+    $end = $off + $len;
+    $size = ino_size($ino);
+    if ($mode == 0) {
+        if ($end > $size) {
+            return ramw_truncate($ino, $end);
+        }
+        return 0;
+    }
+    if ($mode == FALLOC_FL_KEEP_SIZE) {
+        return 0;
+    }
+    $punch = $mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE);
+    $zero = ($mode & ~FALLOC_FL_KEEP_SIZE) == FALLOC_FL_ZERO_RANGE;
+    if (!$punch && !$zero) {
+        return -EOPNOTSUPP;
+    }
+    if ($zero && ($mode & FALLOC_FL_KEEP_SIZE) == 0 && $end > $size) {
+        $r = ramw_truncate($ino, $end);
+        if ($r < 0) {
+            return $r;
+        }
+        $size = $end;
+    }
+    if ($end > $size) {
+        $end = $size;
+    }
+    if ($off < $end) {
+        $r = ramw_own($ino);
+        if ($r < 0) {
+            return $r;
+        }
+        kmemset(ino_data($ino) + $off, 0, $end - $off);
+    }
+    return 0;
+}
+
 // utimensat: only the modification time is kept.
 function sys_utimensat(int $dirfd, int $upath, int $times, int $flags): int
 {
@@ -628,4 +744,15 @@ function ramw_open_create(int $mode): int
         return -ENOTDIR;
     }
     return ramw_create(Path::$out, Path::$outlen, S_IFREG | ($mode & ~Proc::$umask & 0xFFF), 0);
+}
+
+// An anonymous, already-unlinked regular file (memfd, MAP_SHARED|MAP_ANON
+// memory, DRM buffers). It lives while open or mapped.
+function ramw_create_anon(int $mode): int
+{
+    $i = ramw_create(0, 0, S_IFREG | ($mode & 0xFFF), 0);
+    if ($i >= 0) {
+        ino_set($i, 8, INO_DEAD);
+    }
+    return $i;
 }

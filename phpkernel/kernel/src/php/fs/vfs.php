@@ -108,6 +108,33 @@ function path_pop(): void
 // the process cwd unless the path is absolute. Returns the inode, -ENOENT
 // when only the final component is missing (Path::$out then names it, so
 // O_CREAT can use it), or another negative errno.
+// The inode open as descriptor [$p, $p+$n) (decimal) of task $t, or -1.
+function procfs_fd_ino(int $t, int $p, int $n): int
+{
+    if ($n < 1 || $n > 7) {
+        return -1;
+    }
+    $fd = 0;
+    $i = 0;
+    while ($i < $n) {
+        $c = rd8($p + $i);
+        if ($c < 48 || $c > 57) {
+            return -1;
+        }
+        $fd = $fd * 10 + $c - 48;
+        $i++;
+    }
+    $tab = rd64($t + T_FDTAB);
+    if ($tab == 0 || $fd >= NR_FDS) {
+        return -1;
+    }
+    $of = rd64($tab + $fd * 16);
+    if ($of == 0) {
+        return -1;
+    }
+    return rd64($of + OF_INO);
+}
+
 function path_walk(int $len, bool $follow): int
 {
     $src = Path::$src;
@@ -175,6 +202,21 @@ function path_walk(int $len, bool $follow): int
                 $cur = ramfs_find(Path::$out, Path::$outlen);
                 continue;
             }
+        }
+        if (Path::$outlen == 12 && mem_eq_str(Path::$out, 12, "proc/self/fd")) {
+            // /proc/<pid>/fd/<n> is a magic link: it leads to the open
+            // file itself, whatever its name has become.
+            $ino = procfs_fd_ino(Path::$ptask, $src + $s, $clen);
+            if ($ino < 0) {
+                return -ENOENT;
+            }
+            if ($last) {
+                return $ino;
+            }
+            Path::$outlen = ino_namelen($ino);
+            kmemcpy(Path::$out, ino_name($ino), Path::$outlen);
+            $cur = $ino;
+            continue;
         }
         if (Path::$outlen > 0) {
             wr8(Path::$out + Path::$outlen, 47);
@@ -257,8 +299,8 @@ function resolve_user(int $dirfd, int $upath, bool $follow): int
 //   0 open file description (0 = free)   8 FD_CLOEXEC
 
 const NR_FDS = 256;
-const NR_OFILES = 1024;
-const OFILE_SIZE = 64;
+const NR_OFILES = 4096;
+const OFILE_SIZE = 128;
 const OF_REF = 0;
 const OF_INO = 8;
 const OF_OFF = 16;
@@ -317,6 +359,8 @@ function of_alloc(int $ino, int $flags, int $pipe): int
             wr64($of + OF_OFF, 0);
             wr64($of + OF_FLAGS, $flags & ~O_CLOEXEC);
             wr64($of + OF_PIPE, $pipe);
+            wr64($of + OF_KIND, 0);
+            wr64($of + OF_OBJ, 0);
             return $of;
         }
         $i++;
@@ -332,6 +376,10 @@ function of_put(int $of): void
         return;
     }
     flock_release($of);
+    epoll_forget($of);
+    if (rd64($of + OF_KIND) != 0) {
+        kobj_release($of);
+    }
     $p = rd64($of + OF_PIPE);
     if ($p != 0) {
         pipe_release($p, rd64($of + OF_FLAGS));
@@ -491,6 +539,13 @@ function ino_dev(int $ino): int
 
 function vfs_open(int $ino, int $flags): int
 {
+    if (($flags & O_PATH) != 0) {
+        // A handle on the name only: no device open, no I/O.
+        if (($flags & O_DIRECTORY) != 0 && !ino_is($ino, S_IFDIR)) {
+            return -ENOTDIR;
+        }
+        return fd_install($ino, $flags & (O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW), 0);
+    }
     $acc = $flags & O_ACCMODE;
     if (ino_is($ino, S_IFDIR)) {
         if ($acc != 0) {
@@ -512,10 +567,27 @@ function vfs_open(int $ino, int $flags): int
     if (ino_is($ino, S_IFIFO)) {
         return fifo_open($ino, $flags);
     }
-    if (ino_dev($ino) == DEV_TTY && ($flags & O_NOCTTY) == 0) {
-        tty_open_ctty();
+    if (ino_is($ino, S_IFCHR) && ino_rdev($ino) == ((5 << 8) | 2)) {
+        return ptmx_open($ino, $flags);
+    }
+    if (ino_is($ino, S_IFCHR) && (ino_rdev($ino) >> 8) == PTY_MAJOR) {
+        return pts_open($ino, $flags);
+    }
+    if (ino_is($ino, S_IFCHR) && ino_rdev($ino) == (5 << 8)) {
+        $r = devtty_open($flags);
+        if ($r != -1) {
+            return $r;
+        }
+    } else if (ino_dev($ino) == DEV_TTY && ($flags & O_NOCTTY) == 0) {
+        tty_open_ctty(Tty::$con);
     }
     $pt = Path::$ptask;
+    if (ino_is($ino, S_IFCHR) && (ino_rdev($ino) >> 8) == 226) {
+        return drm_open($ino, $flags);
+    }
+    if (ino_is($ino, S_IFCHR) && (ino_rdev($ino) >> 8) == 13) {
+        return evdev_open($ino, $flags);
+    }
     $fd = fd_install($ino, $flags, 0);
     if ($fd >= 0 && $trunc) {
         ramw_truncate($ino, 0);
@@ -539,7 +611,7 @@ function vfs_read(int $fd, int $buf, int $n): int
     }
     $ino = rd64($of + OF_INO);
     $flags = rd64($of + OF_FLAGS);
-    if (($flags & O_ACCMODE) == O_WRONLY) {
+    if (($flags & O_ACCMODE) == O_WRONLY || ($flags & O_PATH) != 0) {
         return -EBADF;
     }
     if ($n < 0) {
@@ -547,6 +619,9 @@ function vfs_read(int $fd, int $buf, int $n): int
     }
     if (!user_ok($buf, $n)) {
         return -EFAULT;
+    }
+    if (rd64($of + OF_KIND) != 0) {
+        return kobj_read($of, $buf, $n);
     }
     $p = rd64($of + OF_PIPE);
     if ($p != 0) {
@@ -557,7 +632,7 @@ function vfs_read(int $fd, int $buf, int $n): int
     }
     $dev = ino_dev($ino);
     if ($dev == DEV_TTY) {
-        return tty_read($buf, $n, $flags);
+        return tty_read(Tty::$con, $buf, $n, $flags);
     }
     if ($dev == DEV_NULL) {
         return 0;
@@ -622,7 +697,7 @@ function vfs_write(int $fd, int $buf, int $n): int
     }
     $ino = rd64($of + OF_INO);
     $flags = rd64($of + OF_FLAGS);
-    if (($flags & O_ACCMODE) == 0 && !ino_is($ino, S_IFCHR)) {
+    if ((($flags & O_ACCMODE) == 0 && !ino_is($ino, S_IFCHR)) || ($flags & O_PATH) != 0) {
         return -EBADF;
     }
     if ($n < 0) {
@@ -631,13 +706,16 @@ function vfs_write(int $fd, int $buf, int $n): int
     if (!user_ok($buf, $n)) {
         return -EFAULT;
     }
+    if (rd64($of + OF_KIND) != 0) {
+        return kobj_write($of, $buf, $n);
+    }
     $p = rd64($of + OF_PIPE);
     if ($p != 0) {
         return pipe_write($p, $buf, $n, $flags);
     }
     $dev = ino_dev($ino);
     if ($dev == DEV_TTY) {
-        return tty_write($buf, $n);
+        return tty_write(Tty::$con, $buf, $n, false);
     }
     if ($dev == DEV_RANDOM) {
         random_mix($buf, $n);
@@ -689,7 +767,7 @@ function vfs_lseek(int $fd, int $off, int $whence): int
         return -EBADF;
     }
     $ino = rd64($of + OF_INO);
-    if (ino_is($ino, S_IFCHR) || rd64($of + OF_PIPE) != 0) {
+    if (ino_is($ino, S_IFCHR) || rd64($of + OF_PIPE) != 0 || (rd64($of + OF_KIND) != 0 && rd64($of + OF_KIND) != K_DMABUF)) {
         return -ESPIPE;
     }
     $pos = 0;
@@ -715,6 +793,11 @@ function vfs_stat(int $ino, int $buf): int
     if (!user_ok($buf, 144)) {
         return -EFAULT;
     }
+    return vfs_stat_k($ino, $buf);
+}
+
+function vfs_stat_k(int $ino, int $buf): int
+{
     kmemset($buf, 0, 144);
     $mode = ino_mode($ino);
     $size = ino_size($ino);

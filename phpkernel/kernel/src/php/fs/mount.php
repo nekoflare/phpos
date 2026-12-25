@@ -63,6 +63,10 @@ const FS_TMPFS = 2;
 const FS_RAMFS = 3;
 const FS_PROC = 4;
 const FS_DEVTMPFS = 5;
+const FS_SYSFS = 6;
+const FS_DEVPTS = 7;
+const DEVPTS_SUPER_MAGIC = 0x1CD1;
+const SYSFS_MAGIC = 0x62656572;
 
 const NR_MOUNTS = 32;
 const MNT_SIZE = 64;
@@ -162,6 +166,8 @@ function mount_init(): void
     mnt_add_lit(FS_ROOTFS, "", "rootfs", MS_RELATIME);
     mnt_add_lit(FS_DEVTMPFS, "dev", "devtmpfs", MS_NOSUID | MS_RELATIME);
     mnt_add_lit(FS_PROC, "proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RELATIME);
+    mnt_add_lit(FS_SYSFS, "sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RELATIME);
+    mnt_add_lit(FS_DEVPTS, "dev/pts", "devpts", MS_NOSUID | MS_NOEXEC | MS_RELATIME);
 }
 
 // Is [$name, $name+$len) the directory $tname or below it?
@@ -282,6 +288,12 @@ function mnt_fs_by_name(int $p, int $n): int
     if (mem_eq_str($p, $n, "devtmpfs")) {
         return FS_DEVTMPFS;
     }
+    if (mem_eq_str($p, $n, "sysfs")) {
+        return FS_SYSFS;
+    }
+    if (mem_eq_str($p, $n, "devpts")) {
+        return FS_DEVPTS;
+    }
     return 0;
 }
 
@@ -318,6 +330,9 @@ function mnt_opt(int $fs, int $k, int $klen, int $v, int $vlen): int
     }
     if ($fs == FS_RAMFS) {
         return 0;       // ramfs ignores options it doesn't know
+    }
+    if ($fs == FS_SYSFS || $fs == FS_DEVPTS) {
+        return 0;       // gid=, mode=, ptmxmode=, newinstance: no uids, one instance
     }
     if ($fs == FS_PROC) {
         if (mem_eq_str($k, $klen, "hidepid") || mem_eq_str($k, $klen, "gid")
@@ -530,6 +545,12 @@ function sys_mount(int $usrc, int $utarget, int $utype, int $flags, int $udata):
     if ($fs == FS_DEVTMPFS && !mem_eq_str(Mnt::$tname, Mnt::$tlen, "dev")) {
         return -EINVAL;
     }
+    if ($fs == FS_SYSFS && !mem_eq_str(Mnt::$tname, Mnt::$tlen, "sys")) {
+        return -EINVAL;
+    }
+    if ($fs == FS_DEVPTS && !mem_eq_str(Mnt::$tname, Mnt::$tlen, "dev/pts")) {
+        return -EINVAL;
+    }
     $parent = mnt_of(Mnt::$tname, Mnt::$tlen);
     if ($fs == FS_TMPFS || $fs == FS_RAMFS) {
         if (mnt_fs($parent) == FS_PROC) {
@@ -681,7 +702,7 @@ function sys_umount2(int $utarget, int $flags): int
     $fs = mnt_fs($m);
     // The root and the synthesized /proc and /dev can't go away; another
     // proc or devtmpfs stacked over them can.
-    if ($fs == FS_ROOTFS || mnt_id($m) <= 3) {
+    if ($fs == FS_ROOTFS || mnt_id($m) <= 3 || ($fs == FS_DEVPTS && mnt_id($m) == 5)) {
         return -EBUSY;
     }
     if (mnt_below($dn, $dl)) {
@@ -725,6 +746,10 @@ function mnt_fs_name(int $fs): void
         g_lit("proc");
     } else if ($fs == FS_DEVTMPFS) {
         g_lit("devtmpfs");
+    } else if ($fs == FS_SYSFS) {
+        g_lit("sysfs");
+    } else if ($fs == FS_DEVPTS) {
+        g_lit("devpts");
     }
 }
 
@@ -886,6 +911,10 @@ function statfs_fill(int $ino, int $buf): int
     $fs = mnt_fs($m);
     if ($fs == FS_PROC) {
         wr64($buf, PROC_SUPER_MAGIC);
+    } else if ($fs == FS_SYSFS) {
+        wr64($buf, SYSFS_MAGIC);
+    } else if ($fs == FS_DEVPTS) {
+        wr64($buf, DEVPTS_SUPER_MAGIC);
     } else {
         if ($fs == FS_TMPFS || $fs == FS_DEVTMPFS) {
             wr64($buf, TMPFS_MAGIC);

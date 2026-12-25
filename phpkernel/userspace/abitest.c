@@ -1,6 +1,7 @@
 // abitest: an ordinary static glibc program that checks a slice of the
 // Linux ABI as implemented by phpkernel. Exit status = number of failures.
 
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +22,9 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <time.h>
+#include <sched.h>
+#include <sys/auxv.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static int fails;
@@ -51,6 +55,48 @@ static void on_usr1(int sig, siginfo_t *si, void *uc)
     got_sig = sig;
 }
 static void on_alarm(int sig) { got_alarm = sig; }
+
+static long ts_ns(const struct timespec *t) { return t->tv_sec * 1000000000L + t->tv_nsec; }
+
+// The vDSO: present, agrees with the real syscalls, never goes backwards,
+// and is fast.
+static void vdso_tests(void)
+{
+    CHECK(getauxval(AT_SYSINFO_EHDR) != 0, "vDSO mapped (AT_SYSINFO_EHDR)");
+    int ok = 1;
+    for (int clk = 0; clk <= 7 && ok; clk++) {
+        if (clk == 2 || clk == 3)
+            continue;
+        struct timespec a, b, c;
+        clock_gettime(clk, &a);
+        syscall(SYS_clock_gettime, clk, &b);
+        clock_gettime(clk, &c);
+        ok = ts_ns(&a) <= ts_ns(&b) && ts_ns(&b) <= ts_ns(&c) && b.tv_nsec < 1000000000L;
+    }
+    CHECK(ok, "vDSO clocks agree with clock_gettime syscall");
+    struct timeval tv;
+    struct timespec rt;
+    CHECK(gettimeofday(&tv, NULL) == 0 && clock_gettime(CLOCK_REALTIME, &rt) == 0
+          && rt.tv_sec - tv.tv_sec <= 1 && time(NULL) - tv.tv_sec <= 1, "gettimeofday/time agree");
+    unsigned cpu = 99, node = 99;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    CHECK(syscall(SYS_getcpu, &cpu, &node, NULL) == 0 && (long)cpu < n && node == 0,
+          "getcpu syscall");
+    int c = sched_getcpu();
+    CHECK(c >= 0 && c < n, "sched_getcpu (vDSO)");
+    struct timespec t0, t1, x;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < 200000; i++)
+        clock_gettime(CLOCK_MONOTONIC, &x);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long v = (ts_ns(&t1) - ts_ns(&t0)) / 200000;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < 20000; i++)
+        syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &x);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long s = (ts_ns(&t1) - ts_ns(&t0)) / 20000;
+    printf("        clock_gettime: %ld ns via vDSO, %ld ns via syscall\n", v, s);
+}
 
 static int has_line(const char *path, const char *needle)
 {
@@ -113,7 +159,7 @@ static void fs_tests(void)
     CHECK(stat("/tmp/mnt", &a) == 0 && (a.st_mode & 07777) == 0755 && a.st_dev == b.st_dev, "mountpoint mode and dev restored");
     unlink("/tmp/mnt/under");
     rmdir("/tmp/mnt");
-    CHECK(mount("x", "/tmp", "sysfs", 0, NULL) != 0 && errno == ENODEV, "unknown fs type is ENODEV");
+    CHECK(mount("x", "/tmp", "nosuchfs", 0, NULL) != 0 && errno == ENODEV, "unknown fs type is ENODEV");
     CHECK(umount("/tmp") != 0 && errno == EINVAL, "umount of a non-mountpoint is EINVAL");
 
     int f1 = open("/tmp/lock", O_CREAT | O_RDWR, 0644);
@@ -325,6 +371,8 @@ int main(int argc, char **argv)
     time_t now = time(NULL);
     CHECK(now > 1700000000, "time() is past 2023 (RTC)");
     printf("        %s", ctime(&now));
+
+    vdso_tests();
 
     char *small = malloc(100);
     CHECK(small != NULL, "malloc(100) via brk");

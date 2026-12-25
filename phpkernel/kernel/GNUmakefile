@@ -45,6 +45,24 @@ bin/kernel: GNUmakefile linker-scripts/x86_64.lds $(OBJ) $(PHP_OBJ)
 	@mkdir -p "$(dir $@)"
 	$(LD) $(LDFLAGS) $(OBJ) $(PHP_OBJ) -o $@
 
+# The vDSO: a tiny position-independent shared object for userspace,
+# embedded into the kernel by src/c/vdso_image.c.
+VDSO_CFLAGS := -target x86_64-unknown-linux-gnu -O2 -fPIC -ffreestanding \
+    -fno-stack-protector -fno-builtin -mno-sse -mno-mmx -mno-red-zone \
+    -fasynchronous-unwind-tables -Wall -Wextra
+
+obj/vdso.so: src/vdso/vdso.c src/vdso/vdso.lds src/vdso/vdso.ver GNUmakefile
+	@mkdir -p "$(dir $@)"
+	$(CC) $(VDSO_CFLAGS) -c src/vdso/vdso.c -o obj/vdso.o
+	$(LD) -shared -nostdlib -soname linux-vdso.so.1 --hash-style=both \
+	    --eh-frame-hdr --build-id=none -z max-page-size=0x1000 \
+	    -T src/vdso/vdso.lds --version-script src/vdso/vdso.ver \
+	    obj/vdso.o -o $@.tmp
+	llvm-objcopy --strip-debug $@.tmp $@
+	rm -f $@.tmp
+
+obj/src/c/vdso_image.c.o: obj/vdso.so
+
 obj/%.c.o: %.c GNUmakefile
 	@mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@

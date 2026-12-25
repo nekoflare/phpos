@@ -84,22 +84,48 @@ trap_return:
 
 /*
  * `syscall`: rcx = user rip, r11 = user rflags, IF/DF/TF/AC already
- * cleared via IA32_FMASK. Single CPU, so plain globals are enough for the
- * stack swap (no swapgs / per-CPU area yet). Selectors match the GDT built
- * in PHP: user cs 0x2b, user ss 0x23.
+ * cleared via IA32_FMASK. Every CPU has its own entry stub (IA32_LSTAR)
+ * and its own pair of slots in syscall_slots[cpu] = { kernel rsp, user
+ * rsp }, so no swapgs or per-CPU segment is needed: the stub's rip-relative
+ * addresses already name its CPU. Selectors match the GDT built in PHP:
+ * user cs 0x2b, user ss 0x23.
  */
-    .globl syscall_entry
-syscall_entry:
-    movq %rsp, syscall_user_rsp(%rip)
-    movq syscall_kernel_rsp(%rip), %rsp
+#define MAX_CPUS 32
+    .balign 64
+    .globl syscall_stubs
+syscall_stubs:
+    .set cpu, 0
+    .rept MAX_CPUS
+    .balign 64
+    movq %rsp, syscall_slots + 16 * cpu + 8(%rip)
+    movq syscall_slots + 16 * cpu(%rip), %rsp
     pushq $0x23
-    pushq syscall_user_rsp(%rip)
+    pushq syscall_slots + 16 * cpu + 8(%rip)
+    jmp syscall_common
+    .set cpu, cpu + 1
+    .endr
+
+syscall_common:
     pushq %r11
     pushq $0x2b
     pushq %rcx
     pushq $0
     pushq $256
     jmp trap_common
+
+/*
+ * Application processors start here (Limine MP, rdi = struct
+ * limine_mp_info *) on a bootloader stack with interrupts off; the
+ * kernel stack to use was put in info->extra_argument.
+ */
+    .globl ap_trampoline
+ap_trampoline:
+    movq 24(%rdi), %rsp
+    xorl %ebp, %ebp
+    call ap_entry_c
+1:  cli
+    hlt
+    jmp 1b
 
 /*
  * switch_stack(&save_rsp, new_rsp): the context switch. Saves the
@@ -126,14 +152,18 @@ switch_stack:
     popq %rbp
     ret
 
+/* A new task's first run: drop the kernel lock like any trap exit. */
     .globl fork_entry
 fork_entry:
+    movq %rsp, %rdi
+    call trap_exit_c
     jmp trap_return
 
-/* enter_frame(frame): load a complete frame and iretq into it. */
+/* enter_frame(frame): load a complete frame and iretq into it (init). */
     .globl enter_frame
 enter_frame:
     movq %rdi, %rsp
+    call trap_exit_c
     jmp trap_return
 
     .section .note.GNU-stack, "", @progbits
